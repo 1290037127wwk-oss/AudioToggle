@@ -1,0 +1,30 @@
+AudioToggle License — Personal, Non-Commercial Use Only
+Copyright (c) 2026 AudioToggle contributors. All rights reserved.
+
+Permission is granted to download and use this software for personal,
+non-commercial purposes only, subject to the following conditions:
+
+1. NON-COMMERCIAL: You may not sell, rent, sublicense, or use this
+   software or any derivative work for commercial purposes, including
+   bundling it with paid products or services.
+2. NO REDISTRIBUTION FOR PROFIT: Redistribution, if any, must be free
+   of charge and must include this license and disclaimer unchanged.
+3. NO WARRANTY: THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+   ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+   WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT.
+4. NO LIABILITY: IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE. You use this software entirely at your own risk.
+5. NOT AFFILIATED: This is an independent personal project. It is not
+   affiliated with, endorsed by, or sponsored by Microsoft, Apple, or
+   any audio hardware manufacturer. All trademarks belong to their
+   respective owners.
+6. TECHNICAL NOTE: This tool uses an undocumented Windows COM interface
+   (IPolicyConfig) to set the default audio endpoint. Microsoft may
+   change or remove it in future Windows versions; no compatibility is
+   guaranteed.
+
+If you do not agree with these terms, do not download or use the software.
