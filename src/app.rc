@@ -1,0 +1,34 @@
+#pragma code_page(65001)
+#include <windows.h>
+101 ICON "../assets/headphone.ico"
+102 ICON "../assets/speaker.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,11,8,0
+PRODUCTVERSION 1,11,8,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "AudioToggle"
+            VALUE "FileDescription", "AudioToggle - 耳机/音响一键切换"
+            VALUE "FileVersion", "1.12.0.0"
+            VALUE "InternalName", "AudioToggle"
+            VALUE "OriginalFilename", "AudioToggle.exe"
+            VALUE "ProductName", "AudioToggle"
+            VALUE "ProductVersion", "1.12.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
+
+1 24 "app.manifest"

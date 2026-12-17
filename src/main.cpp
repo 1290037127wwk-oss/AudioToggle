@@ -53,6 +53,8 @@ static const IID IID_IPolicyConfig    = {0xf8679f50,0x850a,0x41cf,{0x9c,0x72,0x4
 // ---------- globals ----------
 static const UINT WM_TRAY = WM_APP + 1;
 static const UINT WM_SHOW_PANEL = WM_APP + 2;
+static const UINT WM_DEVICE_CHANGED = WM_APP + 20;
+static const UINT WM_VOLUME_CHANGED = WM_APP + 21;
 static const int HOTKEY_ID = 1;
 static const int HOTKEY_PANEL_ID = 2;
 static const int HOTKEY_MIC_ID = 3;
@@ -63,12 +65,223 @@ struct Device { std::wstring id, name; };
 static HINSTANCE g_inst = nullptr;
 static HWND g_main = nullptr, g_panel = nullptr, g_toast = nullptr;
 static NOTIFYICONDATAW g_nid = {};
+// Fixed tray-icon identity: Windows remembers show/hide preference by GUID.
+// Bound to exe path, so keep the exe in one folder and overwrite on upgrade.
+static const GUID TRAY_GUID = {0x410a41e0, 0xe30f, 0x4c37,
+    {0x9d, 0x11, 0x8e, 0x86, 0x0c, 0xae, 0x3f, 0xd3}};
+static bool g_trayGuidOk = true; // false if GUID add failed (exe moved): fall back to uID
+static UINT TrayFlags(UINT base) { return base | (g_trayGuidOk ? NIF_GUID : 0); }
+
+// Event-driven device/volume notifications (like SoundSwitch/EarTrumpet):
+// callbacks run on system threads and only post to the main window.
+class DeviceNotifyClient : public IMMNotificationClient {
+public:
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = this; return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { Post(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { Post(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { Post(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole, LPCWSTR) override {
+        if (flow == eRender) Post();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override {
+        Post(); return S_OK;
+    }
+private:
+    void Post() { if (g_main) PostMessageW(g_main, WM_DEVICE_CHANGED, 0, 0); }
+};
+class VolumeNotifyClient : public IAudioEndpointVolumeCallback {
+public:
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioEndpointVolumeCallback)) {
+            *ppv = this; return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA data) override {
+        if (g_main && data)
+            PostMessageW(g_main, WM_VOLUME_CHANGED,
+                         (WPARAM)(data->fMasterVolume * 1000.0f), 0);
+        return S_OK;
+    }
+};
+static DeviceNotifyClient g_deviceNotify;
+static VolumeNotifyClient g_volumeNotify;
+static IMMDeviceEnumerator* g_enum = nullptr;
+static IAudioEndpointVolume* g_volNotifyObj = nullptr;
 static std::vector<Device> g_devices;
 static std::wstring g_currentId;
 static std::wstring g_cfgPath;
 static std::wstring g_idA, g_nameA, g_idB, g_nameB;
 static bool g_notify = true;
+static bool g_sound = true;   // 提示音
+static float g_soundVol = 0.5f;   // 提示音量 0..1
+static float g_volumeFwd = 0.5f;   // master volume cache for cue compensation
+static int g_soundRowY = -1000;
+static bool g_soundDragging = false;
+#include <mmsystem.h>
+// Prompt cues run on one dedicated worker thread. The worker owns the sample
+// buffer and WAVEHDR until waveOut reports completion; rapid requests replace
+// the pending cue instead of overwriting a buffer that is still playing.
+enum CueKind { CUE_DOWN = 0, CUE_UP = 1, CUE_VOLUME = 2 };
+struct CueRequest {
+    int kind = CUE_UP;
+    float soundVol = 0.5f;
+    float fallbackSysVol = 0.5f;
+    bool valid = false;
+};
+static SRWLOCK g_cueLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_cueReady = CONDITION_VARIABLE_INIT;
+static CueRequest g_cuePending;
+static bool g_cueWorkerStarted = false;
+
+static float CueRealtimeSysVolume(float fallback) {
+    float sys = fallback;
+    IMMDeviceEnumerator* en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                   __uuidof(IMMDeviceEnumerator), (void**)&en)) && en) {
+        IMMDevice* dev = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev) {
+            IAudioEndpointVolume* vol = nullptr;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                        (void**)&vol)) && vol) {
+                float f = 0;
+                if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&f))) sys = f;
+                vol->Release();
+            }
+            dev->Release();
+        }
+        en->Release();
+    }
+    return sys;
+}
+static bool CueHasPending() {
+    AcquireSRWLockShared(&g_cueLock);
+    bool valid = g_cuePending.valid;
+    ReleaseSRWLockShared(&g_cueLock);
+    return valid;
+}
+static void CuePlayOne(const CueRequest& req) {
+    const int SR = 44100, N = SR * 45 / 100;
+    static short buf[44100 * 45 / 100]; // worker-thread only
+    float sys = CueRealtimeSysVolume(req.fallbackSysVol);
+    if (sys < 0.05f) sys = 0.05f;
+    float comp = 1.0f / sqrtf(sys / 0.5f);
+    if (comp > 2.0f) comp = 2.0f;
+    if (comp < 0.5f) comp = 0.5f;
+
+    const bool single = req.kind == CUE_VOLUME;
+    const float f1 = req.kind == CUE_DOWN ? 880.0f : (single ? 659.25f : 587.0f);
+    const float f2 = req.kind == CUE_DOWN ? 587.0f : 880.0f;
+    const float amp = single ? 0.42f : 0.6f;
+    for (int i = 0; i < N; i++) {
+        float v = 0;
+        const float fs[2] = {f1, f2};
+        const int notes = single ? 1 : 2;
+        for (int k = 0; k < notes; k++) {
+            float tt = (i - (k ? SR * 9 / 100 : 0)) / (float)SR;
+            if (tt < 0) continue;
+            float env = expf(-tt * 18.0f);
+            v += env * (sinf(6.2831853f * fs[k] * tt)
+                 + 0.4f * expf(-tt * 40.0f) * sinf(6.2831853f * fs[k] * 4 * tt)
+                 + 0.15f * expf(-tt * 80.0f) * sinf(6.2831853f * fs[k] * 10 * tt));
+        }
+        float s = v * amp * req.soundVol * comp;
+        if (s > 1) s = 1;
+        if (s < -1) s = -1;
+        buf[i] = (short)(s * 32767);
+    }
+
+    WAVEFORMATEX wf = {WAVE_FORMAT_PCM, 1, SR, SR * 2, 2, 16, 0};
+    HANDLE doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!doneEvent) return;
+    HWAVEOUT h = nullptr;
+    if (waveOutOpen(&h, WAVE_MAPPER, &wf, (DWORD_PTR)doneEvent, 0,
+                    CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        CloseHandle(doneEvent);
+        return;
+    }
+    WAVEHDR hdr = {};
+    hdr.lpData = (LPSTR)buf;
+    hdr.dwBufferLength = N * 2;
+    if (waveOutPrepareHeader(h, &hdr, sizeof(hdr)) != MMSYSERR_NOERROR) {
+        waveOutClose(h);
+        CloseHandle(doneEvent);
+        return;
+    }
+    ResetEvent(doneEvent);
+    if (waveOutWrite(h, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR) {
+        DWORD started = GetTickCount();
+        while (!(hdr.dwFlags & WHDR_DONE)) {
+            if (CueHasPending()) {
+                waveOutReset(h); // newest cue replaces the one still playing
+                break;
+            }
+            if (GetTickCount() - started > 2000) {
+                waveOutReset(h);
+                break;
+            }
+            WaitForSingleObject(doneEvent, 10);
+        }
+        started = GetTickCount();
+        while (!(hdr.dwFlags & WHDR_DONE) && GetTickCount() - started <= 2000)
+            WaitForSingleObject(doneEvent, 10);
+    }
+    if (hdr.dwFlags & WHDR_DONE)
+        waveOutUnprepareHeader(h, &hdr, sizeof(hdr));
+    waveOutClose(h);
+    CloseHandle(doneEvent);
+}
+static DWORD WINAPI CueWorker(LPVOID) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    for (;;) {
+        CueRequest req;
+        AcquireSRWLockExclusive(&g_cueLock);
+        while (!g_cuePending.valid)
+            SleepConditionVariableSRW(&g_cueReady, &g_cueLock, INFINITE, 0);
+        req = g_cuePending;
+        g_cuePending.valid = false;
+        ReleaseSRWLockExclusive(&g_cueLock);
+        CuePlayOne(req);
+    }
+    return 0;
+}
+static void QueueCue(int kind) {
+    if (!g_sound || g_soundVol <= 0.001f) return;
+    AcquireSRWLockExclusive(&g_cueLock);
+    if (!g_cueWorkerStarted) {
+        HANDLE th = CreateThread(nullptr, 0, CueWorker, nullptr, 0, nullptr);
+        if (th) {
+            CloseHandle(th);
+            g_cueWorkerStarted = true;
+        }
+    }
+    if (g_cueWorkerStarted) {
+        g_cuePending.kind = kind;
+        g_cuePending.soundVol = g_soundVol;
+        g_cuePending.fallbackSysVol = g_volumeFwd;
+        g_cuePending.valid = true;
+        WakeConditionVariable(&g_cueReady);
+    }
+    ReleaseSRWLockExclusive(&g_cueLock);
+}
+static void PlayCue(bool unmute) { QueueCue(unmute ? CUE_UP : CUE_DOWN); }
+static void PlayVolumeCue() { QueueCue(CUE_VOLUME); }
 static std::vector<std::wstring> g_hiddenIds, g_hiddenNames;
+static std::vector<std::wstring> g_aliasIds, g_aliasNames, g_aliasOrigs; // display-only rename
+static bool g_renameOpen = false;
+static std::wstring g_renameId, g_renameOrig;
+static HWND g_renameWnd = nullptr, g_renameEdit = nullptr;
+static HFONT g_renameFont = nullptr;
 static bool g_editMode = false;
 static bool g_settingsMode = false;
 static bool g_dark = false;
@@ -78,8 +291,12 @@ static DWORD g_panelShownAt = 0;
 static DWORD g_lastAutoHideTick = 0;
 static bool g_panelWasActive = false;
 static bool g_hotkeyOk = false;
-static UINT g_hkSwitchMods = MOD_CONTROL | MOD_ALT, g_hkSwitchVk = VK_F11;
-static UINT g_hkMicMods = MOD_CONTROL | MOD_ALT, g_hkMicVk = VK_F10;
+static const UINT HK_DEFAULT_SWITCH_MODS = MOD_CONTROL | MOD_ALT;
+static const UINT HK_DEFAULT_SWITCH_VK = VK_F11;
+static const UINT HK_DEFAULT_MIC_MODS = MOD_CONTROL | MOD_ALT;
+static const UINT HK_DEFAULT_MIC_VK = VK_F10;
+static UINT g_hkSwitchMods = HK_DEFAULT_SWITCH_MODS, g_hkSwitchVk = HK_DEFAULT_SWITCH_VK;
+static UINT g_hkMicMods = HK_DEFAULT_MIC_MODS, g_hkMicVk = HK_DEFAULT_MIC_VK;
 static int g_captureKind = 0; // 0=none 9=recording switch hotkey 10=recording mic hotkey
 static std::wstring HotkeyName(UINT mods, UINT vk) {
     std::wstring s;
@@ -94,15 +311,33 @@ static std::wstring HotkeyName(UINT mods, UINT vk) {
     else s += L"?";
     return s;
 }
-static bool RegisterAllHotkeys() {
+struct HotkeyRegResult {
+    bool switchOk = false, panelOk = false, micOk = false;
+    DWORD switchErr = 0, panelErr = 0, micErr = 0;
+    bool AllOk() const { return switchOk && panelOk && micOk; }
+};
+static HotkeyRegResult RegisterHotkeySet(UINT switchMods, UINT switchVk, UINT micMods, UINT micVk) {
     UnregisterHotKey(g_main, HOTKEY_ID);
     UnregisterHotKey(g_main, HOTKEY_PANEL_ID);
     UnregisterHotKey(g_main, HOTKEY_MIC_ID);
-    bool ok = RegisterHotKey(g_main, HOTKEY_ID, g_hkSwitchMods | MOD_NOREPEAT, g_hkSwitchVk) != FALSE;
-    RegisterHotKey(g_main, HOTKEY_PANEL_ID, g_hkSwitchMods | MOD_SHIFT | MOD_NOREPEAT, g_hkSwitchVk);
-    RegisterHotKey(g_main, HOTKEY_MIC_ID, g_hkMicMods | MOD_NOREPEAT, g_hkMicVk);
-    g_hotkeyOk = ok;
-    return ok;
+    HotkeyRegResult r;
+    r.switchOk = RegisterHotKey(g_main, HOTKEY_ID, switchMods | MOD_NOREPEAT, switchVk) != FALSE;
+    if (!r.switchOk) r.switchErr = GetLastError();
+    r.panelOk = RegisterHotKey(g_main, HOTKEY_PANEL_ID,
+                               switchMods | MOD_SHIFT | MOD_NOREPEAT, switchVk) != FALSE;
+    if (!r.panelOk) r.panelErr = GetLastError();
+    r.micOk = RegisterHotKey(g_main, HOTKEY_MIC_ID, micMods | MOD_NOREPEAT, micVk) != FALSE;
+    if (!r.micOk) r.micErr = GetLastError();
+    return r;
+}
+static bool RegisterAllHotkeys() {
+    HotkeyRegResult r = RegisterHotkeySet(g_hkSwitchMods, g_hkSwitchVk, g_hkMicMods, g_hkMicVk);
+    g_hotkeyOk = r.switchOk;
+    return r.switchOk;
+}
+static bool HotkeysAreDefault() {
+    return g_hkSwitchMods == HK_DEFAULT_SWITCH_MODS && g_hkSwitchVk == HK_DEFAULT_SWITCH_VK &&
+           g_hkMicMods == HK_DEFAULT_MIC_MODS && g_hkMicVk == HK_DEFAULT_MIC_VK;
 }
 static HHOOK g_mouseHook = nullptr;
 static float g_volume = 0.5f;      // current device master volume 0..1
@@ -114,20 +349,29 @@ static int g_volRowY = 0;          // slider row top (unscaled)
 struct HitRect { RECT r; int kind; int index; }; // kind: 0 device row, 1 pin pill, 2 autostart, 3 notify, 4 exit
 static std::vector<HitRect> g_hits;
 static int g_hoverKind = -1, g_hoverIndex = -1;
-static int g_pressKind = -1, g_pressIndex = -1;   // press feedback
+static int g_pressKind = -1, g_pressIndex = -1;   // press feedback (visual, while pointer is inside)
+static int g_pressOriginKind = -1, g_pressOriginIndex = -1; // click must start and end on same button
 static float g_animT = 1.0f;                      // panel enter/exit progress 0..1
 static bool g_closing = false;
 static DWORD g_animStart = 0;
-static float g_switchPos[2] = {-1, -1};           // animated switch knob 0..1
+static float g_switchPos[3] = {-1, -1, -1};           // animated switch knob 0..1
 static int g_panelW = 360, g_panelH = 300;
 static BYTE g_panelAlpha = 0;
 static int g_panelBaseY = 0, g_panelX = 0;
-static std::wstring g_toastTitle, g_toastName;
-static bool g_toastHeadphone = true;
-static int g_toastGlyph = 0; // 0=headphone 1=speaker 2=mic-on 3=mic-muted
+static const int TOAST_W = 360, TOAST_H = 56; // same width as panel, one line
+static std::wstring g_toastText;
+static int g_toastGlyph = 0; // 0=headphone 1=speaker 2=mic-on 3=mic-muted 4=keyboard
 static BYTE g_toastAlpha = 0;
 static int g_toastPhase = 0; // 0 in, 1 hold, 2 out
 static DWORD g_toastStart = 0;
+static int g_toastX = 0, g_toastY = 0, g_toastTargetY = 0;
+static bool g_toastVisible = false;
+static DWORD g_modeAnimStart = 0;   // settings/edit transition
+static DWORD g_checkAnimStart = 0;  // check pop
+static float g_knobScale = 1.0f;    // slider knob grow
+static DWORD g_captureStart = 0;    // recording breathe
+static DWORD g_lastActivity = 0;    // idle trim tracking
+static bool g_trimmed = false;
 
 // ---------- small utils ----------
 static std::wstring ToLower(std::wstring s) {
@@ -162,6 +406,19 @@ static std::wstring NormalizeName(std::wstring s) {
         out += (wchar_t)towlower(s[i]);
     }
     return out;
+}
+static std::wstring AliasFor(const std::wstring& id, const std::wstring& orig) {
+    for (size_t i = 0; i < g_aliasIds.size(); i++) {
+        bool match = (!g_aliasIds[i].empty() && g_aliasIds[i] == id) ||
+            (i < g_aliasOrigs.size() && !g_aliasOrigs[i].empty() &&
+             NormalizeName(g_aliasOrigs[i]) == NormalizeName(orig));
+        if (match && i < g_aliasNames.size()) return g_aliasNames[i];
+    }
+    return L"";
+}
+static std::wstring DisplayName(const std::wstring& id, const std::wstring& orig) {
+    std::wstring a = AliasFor(id, orig);
+    return a.empty() ? StripNumPrefix(orig) : a;
 }
 static bool IsHeadphoneName(const std::wstring& n) {
     return ContainsI(n, L"headphone") || ContainsI(n, L"headset") ||
@@ -241,6 +498,8 @@ static void LoadConfig() {
         else if (k == "idB") g_idB = Utf8ToWide(v);
         else if (k == "nameB") g_nameB = Utf8ToWide(v);
         else if (k == "notify") g_notify = (v != "0");
+        else if (k == "sound") g_sound = (v != "0");
+        else if (k == "soundVol") g_soundVol = (float)atof(v.c_str());
         else if (k == "hkSwitch" || k == "hkMic") {
             unsigned m = 0, vk = 0;
             if (sscanf(v.c_str(), "%u,%u", &m, &vk) == 2 && vk) {
@@ -250,6 +509,9 @@ static void LoadConfig() {
         }
         else if (k == "hiddenId") g_hiddenIds.push_back(Utf8ToWide(v));
         else if (k == "hiddenName") g_hiddenNames.push_back(Utf8ToWide(v));
+        else if (k == "aliasId") g_aliasIds.push_back(Utf8ToWide(v));
+        else if (k == "aliasName") g_aliasNames.push_back(Utf8ToWide(v));
+        else if (k == "aliasOrig") g_aliasOrigs.push_back(Utf8ToWide(v));
     }
 }
 static void SaveConfig() {
@@ -262,11 +524,18 @@ static void SaveConfig() {
     put("idA", g_idA); put("nameA", g_nameA);
     put("idB", g_idB); put("nameB", g_nameB);
     put("notify", g_notify ? L"1" : L"0");
+    put("sound", g_sound ? L"1" : L"0");
+    { wchar_t b[32]; swprintf(b, 32, L"%.3f", g_soundVol); put("soundVol", b); }
     { wchar_t b[32]; swprintf(b, 32, L"%u,%u", g_hkSwitchMods, g_hkSwitchVk); put("hkSwitch", b); }
     { wchar_t b[32]; swprintf(b, 32, L"%u,%u", g_hkMicMods, g_hkMicVk); put("hkMic", b); }
     for (size_t i = 0; i < g_hiddenIds.size(); i++) {
         put("hiddenId", g_hiddenIds[i]);
         put("hiddenName", i < g_hiddenNames.size() ? g_hiddenNames[i] : L"");
+    }
+    for (size_t i = 0; i < g_aliasIds.size(); i++) {
+        put("aliasId", g_aliasIds[i]);
+        put("aliasName", i < g_aliasNames.size() ? g_aliasNames[i] : L"");
+        put("aliasOrig", i < g_aliasOrigs.size() ? g_aliasOrigs[i] : L"");
     }
     fclose(f);
 }
@@ -469,9 +738,12 @@ static void DrawSwitch(Graphics& g, float x, float y, bool on, const Theme& t, f
     g.FillEllipse(&white, kx, y + 2.0f, 27.0f, 27.0f);
 }
 static void DrawCheck(Graphics& g, float cx, float cy, const Color& c) {
-    Pen pen(c, 2.4f);
+    float pop = 1.0f;
+    DWORD el = GetTickCount() - g_checkAnimStart;
+    if (g_checkAnimStart && el < 220) { float k = el / 220.0f; pop = 0.4f + 0.6f * (1.0f - (1.0f - k) * (1.0f - k)) + 0.15f * sinf(k * 3.14159f); }
+    Pen pen(c, 2.4f * pop);
     pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
-    PointF pts[3] = {{cx - 7, cy}, {cx - 2, cy + 5}, {cx + 8, cy - 6}};
+    PointF pts[3] = {{cx - 7 * pop, cy}, {cx - 2 * pop, cy + 5 * pop}, {cx + 8 * pop, cy - 6 * pop}};
     g.DrawLines(&pen, pts, 3);
 }
 
@@ -529,7 +801,7 @@ static void PresentLayered(HWND hwnd, int w, int h, BYTE alpha, DrawFn draw) {
 
 // ---------- forward ----------
 static void UpdateTray();
-static void ShowToast(const std::wstring& title, const std::wstring& name, bool headphone, bool force = false, int glyph = -1);
+static void ShowToast(const std::wstring& text, int glyph, bool force = false);
 static void ToggleDevices();
 static void ShowPanel();
 static bool PanelVisible();
@@ -720,14 +992,43 @@ static void RefreshVolume() {
     if (g_volCache) { g_volCache->Release(); g_volCache = nullptr; }
     if (IAudioEndpointVolume* v = EndpointVolume()) {
         float f = 0.5f;
-        if (SUCCEEDED(v->GetMasterVolumeLevelScalar(&f))) g_volume = f;
+        if (SUCCEEDED(v->GetMasterVolumeLevelScalar(&f))) { g_volume = f; g_volumeFwd = f; }
         v->Release();
+    }
+}
+static void RebindVolumeNotify() { // follow the current default endpoint
+    if (g_volNotifyObj) {
+        g_volNotifyObj->UnregisterControlChangeNotify(&g_volumeNotify);
+        g_volNotifyObj->Release();
+        g_volNotifyObj = nullptr;
+    }
+    g_volNotifyObj = EndpointVolume();
+    if (g_volNotifyObj)
+        g_volNotifyObj->RegisterControlChangeNotify(&g_volumeNotify);
+}
+static void RegisterNotifications() {
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                   __uuidof(IMMDeviceEnumerator), (void**)&g_enum)) && g_enum)
+        g_enum->RegisterEndpointNotificationCallback(&g_deviceNotify);
+    RebindVolumeNotify();
+    Log("notifications registered enum=%p vol=%p", (void*)g_enum, (void*)g_volNotifyObj);
+}
+static void UnregisterNotifications() {
+    if (g_volNotifyObj) {
+        g_volNotifyObj->UnregisterControlChangeNotify(&g_volumeNotify);
+        g_volNotifyObj->Release();
+        g_volNotifyObj = nullptr;
+    }
+    if (g_enum) {
+        g_enum->UnregisterEndpointNotificationCallback(&g_deviceNotify);
+        g_enum->Release();
+        g_enum = nullptr;
     }
 }
 static void ApplyVolume(float f) {
     float nf = std::max(0.0f, std::min(1.0f, f));
-    if (fabsf(nf - g_volume) < 0.002f) { g_volume = nf; return; }
-    g_volume = nf;
+    if (fabsf(nf - g_volume) < 0.002f) { g_volume = nf; g_volumeFwd = nf; return; }
+    g_volume = nf; g_volumeFwd = nf;
     if (!g_volCache) g_volCache = EndpointVolume();
     if (g_volCache && FAILED(g_volCache->SetMasterVolumeLevelScalar(g_volume, nullptr))) {
         g_volCache->Release();
@@ -738,17 +1039,22 @@ static void ApplyVolume(float f) {
 static void LayoutPanel() {
     g_hits.clear();
     if (g_settingsMode) {
-        RECT back = {12, 12, 92, 44};
+        RECT back = {16, 14, 88, 44};
         g_hits.push_back({back, 8, 0});
         int y = 80;
         RECT ra = {16, y, g_panelW - 16, y + 52};
         g_hits.push_back({ra, 2, 0}); y += 60;
         RECT rn = {16, y, g_panelW - 16, y + 52};
         g_hits.push_back({rn, 3, 0}); y += 60;
+        RECT rs = {16, y, g_panelW - 16, y + 52};
+        g_hits.push_back({rs, 11, 0}); y += 60;
+        g_soundRowY = y; y += 56;
         RECT rh1 = {16, y, g_panelW - 16, y + 52};
         g_hits.push_back({rh1, 9, 0}); y += 60;
         RECT rh2 = {16, y, g_panelW - 16, y + 52};
         g_hits.push_back({rh2, 10, 0}); y += 60;
+        RECT rd = {g_panelW / 2 - 90, y, g_panelW / 2 + 90, y + 36};
+        g_hits.push_back({rd, 13, 0}); y += 44;
         RECT re = {16, y, g_panelW - 16, y + 44};
         g_hits.push_back({re, 4, 0}); y += 44;
         g_panelH = y + 14;
@@ -766,6 +1072,10 @@ static void LayoutPanel() {
         RECT r = {16, y, g_panelW - 16, y + 58};
         if (i < (int)idx.size()) {
             g_hits.push_back({r, 0, idx[i]});
+            if (g_editMode) {
+                RECT pen = {g_panelW - 16 - 116, y + 14, g_panelW - 16 - 72, y + 44};
+                g_hits.push_back({pen, 14, idx[i]});
+            }
             RECT pill = {g_panelW - 16 - 64, y + 15, g_panelW - 16 - 12, y + 43};
             g_hits.push_back({pill, 1, idx[i]});
         }
@@ -776,6 +1086,12 @@ static void LayoutPanel() {
     RECT rv = {16, y, g_panelW - 16, y + 56};
     g_hits.push_back({rv, 6, 0}); y += 56;
     g_panelH = y + 8;
+}
+static const HitRect* HitAt(int x, int y) {
+    POINT pt = {x, y};
+    const HitRect* hit = nullptr;
+    for (auto& h : g_hits) if (PtInRect(&h.r, pt)) hit = &h; // last wins (pill over row)
+    return hit;
 }
 static void DrawGear(Graphics& g, float cx, float cy, float r, const Color& c) {
     Pen pen(c, r * 0.34f);
@@ -803,38 +1119,82 @@ static void PaintPanel() {
         g.TranslateTransform((float)g_panelW, (float)g_panelH);
         g.ScaleTransform(sc, sc);
         g.TranslateTransform(-(float)g_panelW, -(float)g_panelH + dy);
+        { DWORD el2 = GetTickCount() - g_modeAnimStart;
+          if (g_modeAnimStart && el2 < 240) {
+              float k = el2 / 240.0f; float e2 = 1.0f - (1.0f - k) * (1.0f - k);
+              g.TranslateTransform((1.0f - e2) * (g_settingsMode || g_editMode ? 26.0f : -26.0f), 0);
+          } }
         DrawBackdrop(g, g_panelBackdrop, (float)g_panelW, (float)g_panelH, 22);
         FillRound(g, 0.5f, 0.5f, g_panelW - 1.0f, g_panelH - 1.0f, 22, t.bg);
         PaintGlassFinish(g, (float)g_panelW, (float)g_panelH, 22, g_dark);
         if (g_settingsMode) {
-            DrawText(g, L"\x2039 \x8fd4\x56de", 16, 14, 80, 28, 15, t.accent, true); // ‹ 返回
+            if (g_pressKind == 8) FillRound(g, 17, 15, 70, 28, 14, t.separator);
+            else if (g_hoverKind == 8) FillRound(g, 16, 14, 72, 30, 15, t.pillOff);
+            DrawText(g, L"\x2039 \x8fd4\x56de", 16, 14, 72, 30, 15, t.accent, true,
+                     StringAlignmentCenter); // ‹ 返回
             DrawText(g, L"\x8bbe\x7f6e", 0, 14, (float)g_panelW, 28, 17, t.text, true,
                      StringAlignmentCenter); // 设置
             int y = 80;
             auto setRow = [&](const wchar_t* label, bool on, int kind) {
-                FillRound(g, 16, (float)y, g_panelW - 32.0f, 52, 14,
-                          g_hoverKind == kind ? t.cardHover : t.card);
+                bool pressed = g_pressKind == kind;
+                FillRound(g, pressed ? 17.5f : 16, (float)y + (pressed ? 1.5f : 0),
+                          g_panelW - 32.0f - (pressed ? 3 : 0), 52 - (pressed ? 3 : 0), 14,
+                          pressed ? t.separator : (g_hoverKind == kind ? t.cardHover : t.card));
                 DrawText(g, label, 32, (float)y, 220, 52, 15, t.text);
-                DrawSwitch(g, g_panelW - 32 - 51.0f, y + 10.5f, on, t, g_switchPos[kind - 2]);
+                DrawSwitch(g, g_panelW - 32 - 51.0f, y + 10.5f, on, t, g_switchPos[kind == 11 ? 2 : kind - 2]);
                 y += 60;
             };
             setRow(L"\x5f00\x673a\x81ea\x542f", GetAutoStart(), 2);   // 开机自启
             setRow(L"\x5207\x6362\x63d0\x793a", g_notify, 3);          // 切换提示
+            setRow(L"\x63d0\x793a\x97f3", g_sound, 11);               // 提示音
+            { int vy = y;   // 提示音量滑杆
+              DrawText(g, L"\x63d0\x793a\x97f3\x91cf", 32, (float)vy + 2, 160, 22, 14.5f, t.text);
+              wchar_t pct[16]; swprintf(pct, 16, L"%d%%", (int)(g_soundVol * 100 + 0.5f));
+              DrawText(g, pct, g_panelW - 92.0f, (float)vy + 2, 70, 22, 13.5f, t.secondary, false, StringAlignmentFar);
+              float tx = 34.0f, tw = g_panelW - 68.0f, ty = vy + 36.0f;
+              FillRound(g, tx, ty, tw, 6, 3, t.pillOff);
+              FillRound(g, tx, ty, tw * g_soundVol, 6, 3, t.accent);
+              float kx = tx + tw * g_soundVol;
+              float kr = g_soundDragging ? 13.75f : 11.0f;
+              SolidBrush knob(Color(255, 255, 255, 255));
+              g.FillEllipse(&knob, kx - kr, ty + 3.0f - kr, kr * 2, kr * 2);
+              Pen knobEdge(t.separator, 1.0f);
+              g.DrawEllipse(&knobEdge, kx - kr, ty + 3.0f - kr, kr * 2, kr * 2);
+              y = vy + 56; }
             auto hkRow = [&](const wchar_t* label, UINT mods, UINT vk, int kind) {
-                FillRound(g, 16, (float)y, g_panelW - 32.0f, 52, 14,
-                          g_hoverKind == kind ? t.cardHover : t.card);
+                bool pressed = g_pressKind == kind;
+                FillRound(g, pressed ? 17.5f : 16, (float)y + (pressed ? 1.5f : 0),
+                          g_panelW - 32.0f - (pressed ? 3 : 0), 52 - (pressed ? 3 : 0), 14,
+                          pressed ? t.separator : (g_hoverKind == kind ? t.cardHover : t.card));
                 DrawText(g, label, 32, (float)y, 150, 52, 15, t.text);
                 std::wstring val = (g_captureKind == kind)
-                    ? L"\x8bf7\x6309\x4e0b\x7ec4\x5408\x952e\x2026"   // 请按下组合键…
+                    ? L"\x8bf7\x6309\x7ec4\x5408\x952e\xff0c" L"Esc\x53d6\x6d88"   // 请按组合键，Esc取消
                     : HotkeyName(mods, vk);
+                Color valCol = t.secondary;
+                if (g_captureKind == kind) {
+                    float br = 0.55f + 0.45f * sinf((GetTickCount() - g_captureStart) / 280.0f);
+                    valCol = Color((BYTE)(255 * br), t.accent.GetR(), t.accent.GetG(), t.accent.GetB());
+                }
                 DrawText(g, val, g_panelW - 32 - 170.0f, (float)y, 170, 52, 14,
-                         g_captureKind == kind ? t.accent : t.secondary,
+                         valCol,
                          g_captureKind == kind, StringAlignmentFar);
                 y += 60;
             };
             hkRow(L"\x5207\x6362\x5feb\x6377\x952e", g_hkSwitchMods, g_hkSwitchVk, 9); // 切换快捷键
             hkRow(L"\x9759\x97f3\x5feb\x6377\x952e", g_hkMicMods, g_hkMicVk, 10);       // 静音快捷键
-            if (g_hoverKind == 4)
+            { bool isDefault = HotkeysAreDefault();
+              bool pressed = g_pressKind == 13 && !isDefault;
+              float rx = g_panelW / 2.0f - 90.0f;
+              if (pressed) FillRound(g, rx + 1, (float)y + 1, 178, 34, 17, t.separator);
+              else if (!isDefault && g_hoverKind == 13)
+                  FillRound(g, rx, (float)y, 180, 36, 18, t.pillOff);
+              DrawText(g, L"\x6062\x590d\x9ed8\x8ba4\x5feb\x6377\x952e", rx, (float)y, 180, 36, 14,
+                       isDefault ? t.secondary : t.accent, false, StringAlignmentCenter);
+              // 恢复默认快捷键（次级操作，不与设置行同级）
+              y += 44; }
+            if (g_pressKind == 4)
+                FillRound(g, 17.5f, (float)y + 1.5f, g_panelW - 35.0f, 41, 12, t.separator);
+            else if (g_hoverKind == 4)
                 FillRound(g, 16, (float)y, g_panelW - 32.0f, 44, 12, t.card);
             DrawText(g, L"\x9000\x51fa", 16, (float)y, g_panelW - 32.0f, 44, 14.5f, t.red,
                      false, StringAlignmentCenter); // 退出
@@ -844,21 +1204,31 @@ static void PaintPanel() {
         // edit button (top-right, iOS-style)
         {
             float ex = g_panelW - 124.0f;
-            if (g_hoverKind == 5) FillRound(g, ex, 14, 60, 30, 15, t.pillOff);
+            if (g_pressKind == 5) FillRound(g, ex + 1, 15, 58, 28, 14, t.separator);
+            else if (g_hoverKind == 5) FillRound(g, ex, 14, 60, 30, 15, t.pillOff);
             DrawText(g, g_editMode ? L"\x5b8c\x6210" : L"\x7f16\x8f91", ex, 14, 60, 30, 14,
                      t.accent, true, StringAlignmentCenter); // 完成 / 编辑
         }
         {
             float gx = g_panelW - 36.0f, gy = 28.0f;
-            if (g_hoverKind == 7 || g_pressKind == 7) {
+            if (g_pressKind == 7) {
+                SolidBrush hb(t.separator);
+                g.FillEllipse(&hb, gx - 16.0f, gy - 16.0f, 32.0f, 32.0f);
+            } else if (g_hoverKind == 7) {
                 SolidBrush hb(t.pillOff);
                 g.FillEllipse(&hb, gx - 17.0f, gy - 17.0f, 34.0f, 34.0f);
             }
             DrawGear(g, gx, gy, 10.5f, t.secondary);
         }
         std::wstring sub;
-        if (g_editMode)
-            sub = L"\x70b9\x300c\x9690\x85cf\x300d\x6536\x8d77\x4e0d\x7528\x7684\x8bbe\x5907\xff0c\x70b9\x300c\x5b8c\x6210\x300d\x9000\x51fa"; // 点「隐藏」收起不用的设备，点「完成」退出
+        if (g_hoverKind == 7)
+            sub = L"\x8bbe\x7f6e\xff1a\x5f00\x673a\x81ea\x542f\x3001\x63d0\x793a\x97f3\x548c\x5feb\x6377\x952e"; // 设置：开机自启、提示音和快捷键
+        else if (g_hoverKind == 5 && !g_editMode)
+            sub = L"\x9690\x85cf\x4e0d\x7528\x7684\x8bbe\x5907"; // 隐藏不用的设备
+        else if (g_editMode)
+            sub = L"\x70b9\x300c\x6539\x540d\x300d\x91cd\x547d\x540d\xff0c\x70b9\x300c\x9690\x85cf\x300d\x6536\x8d77\x4e0d\x7528\x7684\x8bbe\x5907"; // 点「改名」重命名，点「隐藏」收起不用的设备
+        else if (g_devices.size() == 1)
+            sub = L"\x53ea\x6709\x4e00\x4e2a\x64ad\x653e\x8bbe\x5907\xff0c\x65e0\x6cd5\x6765\x56de\x5207\x6362"; // 只有一个播放设备，无法来回切换
         else if (PairReady())
             sub = g_hotkeyOk
                 ? HotkeyName(g_hkSwitchMods, g_hkSwitchVk) + L" \x5207\x6362 \xb7 " + HotkeyName(g_hkMicMods, g_hkMicVk) + L" \x9759\x97f3\x9ea6\x514b\x98ce"
@@ -885,7 +1255,7 @@ static void PaintPanel() {
             bool hidden = IsHidden(d);
             bool current = (d.id == g_currentId);
             bool hover = (g_hoverKind == 0 && g_hoverIndex == (int)i);
-            bool pressed = (g_pressKind == 0 && g_pressIndex == (int)i);
+            bool pressed = !g_editMode && (g_pressKind == 0 && g_pressIndex == (int)i);
             FillRound(g, pressed ? 17.5f : 16, (float)y + (pressed ? 1.5f : 0),
                       g_panelW - 32.0f - (pressed ? 3 : 0), 58 - (pressed ? 3 : 0), 14,
                       pressed ? t.separator : (hover ? t.cardHover : t.card));
@@ -897,23 +1267,40 @@ static void PaintPanel() {
             g.FillEllipse(&circle, cx - 19.0f, cy - 19.0f, 38.0f, 38.0f);
             DrawGlyph(g, cx, cy, 21, IsHeadphoneName(d.name),
                       current ? Color(255, 255, 255, 255) : t.secondary);
-            DrawText(g, StripNumPrefix(d.name), 78, y + 7.0f, 186, 24, 15,
+            std::wstring alias = AliasFor(d.id, d.name);
+            DrawText(g, alias.empty() ? StripNumPrefix(d.name) : alias, 78, y + 7.0f,
+                     g_editMode ? 148.0f : 186.0f, 24, 15,
                      hidden ? t.secondary : t.text, current && !hidden);
-            std::wstring status = hidden ? L"\x5df2\x9690\x85cf"                    // 已隐藏
+            std::wstring status = !alias.empty() ? StripNumPrefix(d.name) // original name stays visible
+                : hidden ? L"\x5df2\x9690\x85cf"                    // 已隐藏
                 : current ? L"\x5f53\x524d\x8f93\x51fa"                              // 当前输出
                 : g_editMode ? L"\x663e\x793a\x4e2d"                                  // 显示中
                 : L"\x70b9\x51fb\x5207\x6362";                                        // 点击切换
-            DrawText(g, status, 78, y + 31.0f, 186, 20, 12,
+            DrawText(g, status, 78, y + 31.0f, g_editMode ? 148.0f : 186.0f, 20, 12,
                      current && !hidden ? t.accent : t.secondary);
-            if (current) DrawCheck(g, g_panelW - 16 - 80.0f, cy, t.accent);
+            if (current && !g_editMode) DrawCheck(g, g_panelW - 16 - 80.0f, cy, t.accent);
+            if (g_editMode) { // rename button (text, not an icon)
+                float bx = g_panelW - 16 - 116.0f, by = y + 14.0f;
+                bool ph = (g_hoverKind == 14 && g_hoverIndex == (int)i);
+                bool pp = (g_pressKind == 14 && g_pressIndex == (int)i);
+                Color bg = pp ? t.separator : (ph ? Color(255, 64, 156, 255) : t.pillOff);
+                FillRound(g, bx + (pp ? 1 : 0), by + (pp ? 1 : 0),
+                          44 - (pp ? 2 : 0), 30 - (pp ? 2 : 0), 15, bg);
+                DrawText(g, L"\x6539\x540d", bx, by, 44, 30, 13, // 改名
+                         ph && !pp ? Color(255, 255, 255, 255) : t.accent, true,
+                         StringAlignmentCenter);
+            }
             // pill: pair selection normally, hide/show in edit mode
             int slot = PairSlot(d);
             float px = g_panelW - 16 - 64.0f, py = y + 15.0f;
             bool pillHover = (g_hoverKind == 1 && g_hoverIndex == (int)i);
+            bool pillPressed = (g_pressKind == 1 && g_pressIndex == (int)i);
             bool pillOn = g_editMode ? hidden : (slot >= 0);
             Color pillBg = pillOn ? t.accent : t.pillOff;
-            if (pillHover && !pillOn) pillBg = t.separator;
-            FillRound(g, px, py, 52, 28, 14, pillBg);
+            if (pillPressed) pillBg = pillOn ? Color(255, 0, 96, 200) : t.separator;
+            else if (pillHover) pillBg = pillOn ? Color(255, 64, 156, 255) : t.separator;
+            FillRound(g, px + (pillPressed ? 1 : 0), py + (pillPressed ? 1 : 0),
+                      52 - (pillPressed ? 2 : 0), 28 - (pillPressed ? 2 : 0), 14, pillBg);
             std::wstring pillText = g_editMode
                 ? (hidden ? L"\x663e\x793a" : L"\x9690\x85cf")   // 显示 / 隐藏
                 : (slot >= 0 ? L"\x5df2\x9009" : L"\x9009\x5b83"); // 已选 / 选它
@@ -937,10 +1324,11 @@ static void PaintPanel() {
             FillRound(g, tx, ty, tw, 6, 3, t.pillOff);
             FillRound(g, tx, ty, tw * g_volume, 6, 3, t.accent);
             float kx = tx + tw * g_volume;
+            float kr = 11.0f * g_knobScale;
             SolidBrush knob(Color(255, 255, 255, 255));
-            g.FillEllipse(&knob, kx - 11.0f, ty - 8.0f, 22.0f, 22.0f);
+            g.FillEllipse(&knob, kx - kr, ty + 3.0f - kr, kr * 2, kr * 2);
             Pen knobEdge(t.separator, 1.0f);
-            g.DrawEllipse(&knobEdge, kx - 11.0f, ty - 8.0f, 22.0f, 22.0f);
+            g.DrawEllipse(&knobEdge, kx - kr, ty + 3.0f - kr, kr * 2, kr * 2);
             y = vy + 56;
         }
     });
@@ -995,8 +1383,12 @@ static void ShowPanel() {
     SetForegroundWindow(g_panel);
     if (!g_mouseHook)
         g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, g_inst, 0);
-    SetTimer(g_panel, 3, 80, nullptr); // click-outside poll fallback
     g_panelAlpha = 0;
+    if (g_toastVisible) { // toast slides above panel
+        int th = (int)(TOAST_H * g_scale);
+        g_toastTargetY = g_panelBaseY - th - (int)(8 * g_scale);
+        g_toastX = g_panelX; // same width as panel: both edges aligned
+    }
     g_animT = 0; g_closing = false; g_animStart = GetTickCount();
     SetTimer(g_panel, 1, 8, nullptr); // Fluent flyout entrance
     PaintPanel();
@@ -1007,8 +1399,15 @@ static void HidePanelNow() {
     if (!IsWindowVisible(g_panel)) return;
     if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = nullptr; }
     KillTimer(g_panel, 1);
-    KillTimer(g_panel, 3);
     ShowWindow(g_panel, SW_HIDE);
+    if (g_toastVisible) { // fallback: never leave the toast floating above a gone panel
+        RECT work = WorkAreaNearCursor();
+        int tw = (int)(TOAST_W * g_scale), th = (int)(TOAST_H * g_scale);
+        g_toastX = work.right - tw - (int)(12 * g_scale);
+        g_toastTargetY = work.bottom - th - (int)(12 * g_scale);
+    }
+    if (g_panelBackdrop) { delete g_panelBackdrop; g_panelBackdrop = nullptr; }
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
     g_lastPanelHide = GetTickCount();
     g_hoverKind = -1; g_hoverIndex = -1;
     g_editMode = false;
@@ -1017,6 +1416,12 @@ static void HidePanelNow() {
 }
 static void HidePanel() {
     if (!PanelVisible() || g_closing) return;
+    if (g_toastVisible) { // toast slides back to corner
+        RECT work = WorkAreaNearCursor();
+        int tw = (int)(TOAST_W * g_scale), th = (int)(TOAST_H * g_scale);
+        g_toastX = work.right - tw - (int)(12 * g_scale);
+        g_toastTargetY = work.bottom - th - (int)(12 * g_scale);
+    }
     g_closing = true;
     g_animStart = GetTickCount();
     g_lastAutoHideTick = GetTickCount();
@@ -1036,6 +1441,16 @@ static void FitPanel() { // re-anchor bottom edge after row count changes
     g_panelBaseY = work.bottom - h - (int)(12 * g_scale);
     SetWindowPos(g_panel, HWND_TOPMOST, g_panelX, g_panelBaseY, w, h, SWP_NOACTIVATE);
     ApplyRoundedRegion(g_panel, w, h, 22);
+    if (g_toastVisible && PanelVisible() && !g_closing) { // toast follows panel height changes
+        g_toastX = g_panelX;
+        g_toastTargetY = g_panelBaseY - (int)(TOAST_H * g_scale) - (int)(8 * g_scale);
+        g_toastY = g_toastTargetY; // snap with the panel resize, never overlap it
+        SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastY, 0, 0,
+                     SWP_NOACTIVATE | SWP_NOSIZE);
+        if (g_toastBackdrop) { delete g_toastBackdrop; g_toastBackdrop = nullptr; }
+        g_toastBackdrop = CaptureBackdrop(g_toastX, g_toastY,
+            (int)(TOAST_W * g_scale), (int)(TOAST_H * g_scale));
+    }
     PaintPanel();
 }
 
@@ -1043,50 +1458,82 @@ static void FitPanel() { // re-anchor bottom edge after row count changes
 static void PaintToast() {
     if (!g_toast) return;
     Theme t = GetTheme();
-    const int W = 300, H = 68;
+    const int W = TOAST_W, H = TOAST_H;
     int w = (int)(W * g_scale), h = (int)(H * g_scale);
     PresentLayered(g_toast, w, h, g_toastAlpha, [&](Graphics& g) {
         DrawBackdrop(g, g_toastBackdrop, (float)W, (float)H, 20);
         FillRound(g, 0.5f, 0.5f, W - 1.0f, H - 1.0f, 20, t.bg);
         PaintGlassFinish(g, (float)W, (float)H, 20, g_dark);
         SolidBrush circle(t.accent);
-        g.FillEllipse(&circle, 16.0f, 15.0f, 38.0f, 38.0f);
-        if (g_toastGlyph >= 2) {
-            // microphone glyph, optional slash when muted
-            Color wc(255, 255, 255, 255);
-            FillRound(g, 35 - 4.5f, 34 - 11.0f, 9, 15, 4.5f, wc);
+        g.FillEllipse(&circle, 14.0f, 9.0f, 38.0f, 38.0f);
+        const float cx = 33.0f, cy = 28.0f;
+        Color wc(255, 255, 255, 255);
+        if (g_toastGlyph == 2 || g_toastGlyph == 3) {
+            FillRound(g, cx - 4.5f, cy - 11.0f, 9, 15, 4.5f, wc);
             Pen pen(wc, 2.2f);
             pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound);
-            g.DrawArc(&pen, 35 - 8.0f, 34 - 6.0f, 16.0f, 14.0f, 0.0f, 180.0f);
-            g.DrawLine(&pen, 35.0f, 34 + 8.0f, 35.0f, 34 + 12.0f);
+            g.DrawArc(&pen, cx - 8.0f, cy - 6.0f, 16.0f, 14.0f, 0.0f, 180.0f);
+            g.DrawLine(&pen, cx, cy + 8.0f, cx, cy + 12.0f);
             if (g_toastGlyph == 3) {
                 Pen slash(Color(255, 255, 69, 58), 2.6f);
                 slash.SetStartCap(LineCapRound); slash.SetEndCap(LineCapRound);
-                g.DrawLine(&slash, 35 - 10.0f, 34 + 10.0f, 35 + 10.0f, 34 - 10.0f);
+                g.DrawLine(&slash, cx - 10.0f, cy + 10.0f, cx + 10.0f, cy - 10.0f);
             }
+        } else if (g_toastGlyph == 4) { // keyboard
+            Pen pen(wc, 2.0f);
+            GraphicsPath kb; RoundRectPath(kb, cx - 12.0f, cy - 8.0f, 24.0f, 16.0f, 4.0f);
+            g.DrawPath(&pen, &kb);
+            SolidBrush key(wc);
+            for (int r = 0; r < 2; r++)
+                for (int c = 0; c < 4; c++)
+                    g.FillEllipse(&key, cx - 8.5f + c * 5.0f, cy - 4.5f + r * 6.0f, 2.4f, 2.4f);
+            FillRound(g, cx - 6.0f, cy + 4.0f, 12.0f, 2.2f, 1.1f, wc);
         } else {
-            DrawGlyph(g, 35, 34, 21, g_toastHeadphone, Color(255, 255, 255, 255));
+            DrawGlyph(g, cx, cy, 21, g_toastGlyph == 0, wc);
         }
-        DrawText(g, g_toastTitle, 68, 10, W - 84.0f, 20, 12, t.secondary);
-        DrawText(g, g_toastName, 68, 30, W - 84.0f, 26, 15.5f, t.text, true);
+        DrawText(g, g_toastText, 64, 0, W - 80.0f, (float)H, 15, t.text, true);
     });
 }
-static void ShowToast(const std::wstring& title, const std::wstring& name, bool headphone, bool force, int glyph) {
+static void ShowToast(const std::wstring& text, int glyph, bool force) {
     if (!g_notify && !force) return;
-    if (PanelVisible() && !force) return; // panel already shows the switch result
-    g_toastTitle = title;
-    g_toastName = StripNumPrefix(name);
-    g_toastHeadphone = headphone;
-    g_toastGlyph = glyph >= 0 ? glyph : (headphone ? 0 : 1);
+    { // exclusive fullscreen: no window can draw over game -> system balloon
+        QUERY_USER_NOTIFICATION_STATE st = QUNS_ACCEPTS_NOTIFICATIONS;
+        if (SUCCEEDED(SHQueryUserNotificationState(&st)) &&
+            (st == QUNS_BUSY || st == QUNS_RUNNING_D3D_FULL_SCREEN)) {
+            NOTIFYICONDATAW nid = g_nid;
+            nid.uFlags = TrayFlags(NIF_INFO);
+            wcsncpy(nid.szInfoTitle, L"AudioToggle", 63);
+            wcsncpy(nid.szInfo, text.c_str(), 255);
+            nid.dwInfoFlags = NIIF_NONE;
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            return;
+        }
+    }
+    if (PanelVisible() && !g_closing && !force) return; // open panel already shows the result
+    g_toastText = text;
+    g_toastGlyph = glyph;
     g_dark = IsDarkMode();
-    RECT work = WorkAreaNearCursor();
-    int w = (int)(300 * g_scale), h = (int)(68 * g_scale);
-    int x = work.right - w - (int)(16 * g_scale);
-    int y = work.bottom - h - (int)(16 * g_scale);
+    { // refresh scale in case system scaling changed since startup/panel open
+        HDC dc = GetDC(nullptr);
+        if (dc) {
+            g_scale = GetDeviceCaps(dc, LOGPIXELSX) / 96.0f;
+            ReleaseDC(nullptr, dc);
+        }
+    }
+    RECT work = WorkAreaNearCursor(); // same anchor as the panel
+    int w = (int)(TOAST_W * g_scale), h = (int)(TOAST_H * g_scale);
+    int x = work.right - w - (int)(12 * g_scale);
+    int y = work.bottom - h - (int)(12 * g_scale);
+    if (PanelVisible() && !g_closing) { // avoid an open panel: sit above it
+        RECT pr = {}; GetWindowRect(g_panel, &pr);
+        y = pr.top - h - (int)(8 * g_scale);
+        x = pr.left; // same width as panel: both edges aligned
+    }
+    g_toastX = x; g_toastTargetY = y; g_toastY = y + (int)(24 * g_scale); g_toastVisible = true;
     EnableAcrylic(g_toast, g_dark);
     if (g_toastBackdrop) { delete g_toastBackdrop; g_toastBackdrop = nullptr; }
     g_toastBackdrop = CaptureBackdrop(x, y, w, h);
-    SetWindowPos(g_toast, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastY, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     ApplyRoundedRegion(g_toast, w, h, 20);
     g_toastAlpha = 0;
     g_toastPhase = 0;
@@ -1097,7 +1544,7 @@ static void ShowToast(const std::wstring& title, const std::wstring& name, bool 
 
 // ---------- actions ----------
 static std::wstring CurrentName() {
-    for (auto& d : g_devices) if (d.id == g_currentId) return d.name;
+    for (auto& d : g_devices) if (d.id == g_currentId) return DisplayName(d.id, d.name);
     return L"";
 }
 static void DoSwitch(const Device& d) {
@@ -1105,9 +1552,9 @@ static void DoSwitch(const Device& d) {
         RefreshDevices();
         RefreshVolume(); // volume cache must follow the new default device
         UpdateTray();
-        ShowToast(L"\x5df2\x5207\x6362\x5230", d.name, IsHeadphoneName(d.name)); // 已切换到
+        ShowToast(L"\x5df2\x5207\x6362\x5230 " + DisplayName(d.id, d.name), IsHeadphoneName(d.name) ? 0 : 1);
     } else {
-        ShowToast(L"\x5207\x6362\x5931\x8d25", d.name, IsHeadphoneName(d.name)); // 切换失败
+        ShowToast(L"\x5207\x6362\x5931\x8d25\xff1a" + DisplayName(d.id, d.name), IsHeadphoneName(d.name) ? 0 : 1);
     }
 }
 static void ToggleDevices() {
@@ -1117,15 +1564,11 @@ static void ToggleDevices() {
     if (!a || !b) {
         if (g_devices.size() <= 1) {
             // Single output device: nothing to switch, don't pop the panel.
-            ShowToast(L"\x65e0\x6cd5\x5207\x6362",          // 无法切换
-                      L"\x53ea\x6709\x4e00\x4e2a\x64ad\x653e\x8bbe\x5907", // 只有一个播放设备
-                      IsHeadphoneName(CurrentName()), true);
+            ShowToast(L"\x65e0\x6cd5\x5207\x6362\xff1a\x53ea\x6709\x4e00\x4e2a\x64ad\x653e\x8bbe\x5907", IsHeadphoneName(CurrentName()) ? 0 : 1, true);
             return;
         }
         ShowPanel();
-        ShowToast(L"\x5148\x9009\x4e24\x4e2a\x8bbe\x5907",          // 先选两个设备
-                  L"\x70b9\x300c\x9009\x5b83\x300d\x6311\x8033\x673a\x548c\x97f3\x54cd", // 点「选它」挑耳机和音响
-                  true);
+        ShowToast(L"\x5148\x70b9\x300c\x9009\x5b83\x300d\x6311\x8033\x673a\x548c\x97f3\x54cd", 0);
         return;
     }
     Device target = (g_currentId == a->id) ? *b : *a;
@@ -1171,15 +1614,15 @@ static void ToggleMicMute() {
     col->Release();
     Log("mic toggle mute=%d devices=%d done=%d", targetMute ? 1 : 0, (int)count, done);
     if (!done) {
-        Beep(300, 120);
-        ShowToast(L"\x9ea6\x514b\x98ce", L"\x672a\x627e\x5230\x9ea6\x514b\x98ce\x8bbe\x5907", true, true, 3); // 麦克风 / 未找到麦克风设备
+        PlayCue(false);
+        ShowToast(L"\x672a\x627e\x5230\x9ea6\x514b\x98ce\x8bbe\x5907", 3, true);
         return;
     }
-    Beep(targetMute ? 520 : 880, 90); // audible state cue in-game
+    PlayCue(!targetMute); // audible state cue in-game
     if (targetMute)
-        ShowToast(L"\x9ea6\x514b\x98ce", L"\x5df2\x9759\x97f3 \xb7 \x961f\x53cb\x542c\x4e0d\x5230", true, true, 3);
+        ShowToast(L"\x9ea6\x514b\x98ce\x5df2\x9759\x97f3\xff0c\x961f\x53cb\x542c\x4e0d\x5230", 3, true);
     else
-        ShowToast(L"\x9ea6\x514b\x98ce", L"\x5df2\x5f00\x9ea6", true, true, 2);
+        ShowToast(L"\x9ea6\x514b\x98ce\x5df2\x5f00\x9ea6", 2, true);
 }
 static void ToggleHidden(const Device& d) {
     if (IsHidden(d)) {
@@ -1210,12 +1653,23 @@ static void TogglePair(const Device& d) {
     SaveConfig();
     PaintPanel();
     if (PairReady())
-        ShowToast(L"\x5207\x6362\x7ec4\x5408\x5df2\x9009\x597d",   // 切换组合已选好
-                  L"\x53f3\x952e\x70b9\x56fe\x6807\x5373\x53ef\x5207\x6362", // 左键点图标即可切换
-                  IsHeadphoneName(CurrentName()));
+        ShowToast(L"\x5207\x6362\x7ec4\x5408\x5df2\x9009\x597d\xff0c\x53f3\x952e\x56fe\x6807\x5373\x53ef\x5207\x6362", IsHeadphoneName(CurrentName()) ? 0 : 1);
 }
-
-// ---------- tray ----------
+static void AddTrayIcon() {
+    g_nid.uFlags = TrayFlags(0); Shell_NotifyIconW(NIM_DELETE, &g_nid); // clear any stale registration first
+    g_nid.uFlags = TrayFlags(NIF_ICON | NIF_MESSAGE | NIF_TIP); // restore full flags for ADD
+    if (!Shell_NotifyIconW(NIM_ADD, &g_nid) && g_trayGuidOk) {
+        // GUID is bound to the exe path; a moved exe cannot reuse it.
+        Log("tray NIM_ADD with GUID failed, falling back to uID");
+        g_trayGuidOk = false;
+        g_nid.guidItem = GUID{};
+        g_nid.uFlags = TrayFlags(NIF_ICON | NIF_MESSAGE | NIF_TIP);
+        Shell_NotifyIconW(NIM_ADD, &g_nid);
+    }
+    g_nid.uVersion = NOTIFYICON_VERSION_4;
+    g_nid.uFlags = TrayFlags(0);
+    Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+}
 static HICON g_iconHeadphone = nullptr, g_iconSpeaker = nullptr;
 static void UpdateTray() {
     if (!g_iconHeadphone) {
@@ -1225,29 +1679,131 @@ static void UpdateTray() {
         Log("tray icons loaded head=%p spk=%p", (void*)g_iconHeadphone, (void*)g_iconSpeaker);
     }
     std::wstring name = CurrentName();
-    g_nid.hIcon = IsHeadphoneName(name) ? g_iconHeadphone : g_iconSpeaker;
+    std::wstring orig;
+    for (auto& d : g_devices) if (d.id == g_currentId) orig = d.name;
+    HICON newIcon = IsHeadphoneName(orig) ? g_iconHeadphone : g_iconSpeaker;
+    if (g_nid.hIcon && g_nid.hIcon != newIcon) { // transition blink
+        g_nid.hIcon = newIcon;
+        g_nid.uFlags = TrayFlags(NIF_ICON);
+        Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    }
+    g_nid.hIcon = newIcon;
     std::wstring tip = L"\x5f53\x524d\xff1a" + StripNumPrefix(name) +   // 当前：
         L"\n\x5de6\x952e\x6253\x5f00\x9762\x677f \x00b7 \x53f3\x952e\x5207\x6362\x8bbe\x5907"; // 左键切换 · 右键选设备
     if (tip.size() > 127) tip.resize(127);
     wcsncpy(g_nid.szTip, tip.c_str(), 127);
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uFlags = TrayFlags(NIF_ICON | NIF_MESSAGE | NIF_TIP);
     if (!Shell_NotifyIconW(NIM_MODIFY, &g_nid)) {
         Log("tray NIM_MODIFY failed, re-adding");
-        Shell_NotifyIconW(NIM_ADD, &g_nid);
-        g_nid.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+        AddTrayIcon();
     }
 }
 static void AddTray() {
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_main;
     g_nid.uID = TRAY_ID;
+    g_nid.guidItem = TRAY_GUID;
     g_nid.uCallbackMessage = WM_TRAY;
+    g_nid.uFlags = TrayFlags(NIF_ICON | NIF_MESSAGE | NIF_TIP);
     RefreshDevices();
-    UpdateTray();
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
-    g_nid.uVersion = NOTIFYICON_VERSION_4;
-    Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+    UpdateTray(); // NIM_MODIFY fails on first run -> AddTrayIcon()
+}
+
+// ---------- rename dialog (display-only alias) ----------
+static void SetAlias(const std::wstring& id, const std::wstring& orig, const std::wstring& alias) {
+    std::vector<std::wstring> ids, names, origs;
+    for (size_t i = 0; i < g_aliasIds.size(); i++) {
+        bool match = (!g_aliasIds[i].empty() && g_aliasIds[i] == id) ||
+            (i < g_aliasOrigs.size() && NormalizeName(g_aliasOrigs[i]) == NormalizeName(orig));
+        if (!match) {
+            ids.push_back(g_aliasIds[i]);
+            names.push_back(i < g_aliasNames.size() ? g_aliasNames[i] : L"");
+            origs.push_back(i < g_aliasOrigs.size() ? g_aliasOrigs[i] : L"");
+        }
+    }
+    if (!alias.empty()) { ids.push_back(id); names.push_back(alias); origs.push_back(orig); }
+    g_aliasIds = ids; g_aliasNames = names; g_aliasOrigs = origs;
+    SaveConfig();
+}
+static void CloseRename() {
+    if (g_renameWnd) { DestroyWindow(g_renameWnd); g_renameWnd = nullptr; g_renameEdit = nullptr; }
+    if (g_renameFont) { DeleteObject(g_renameFont); g_renameFont = nullptr; }
+    g_renameOpen = false;
+    if (g_panel) { SetForegroundWindow(g_panel); SetFocus(g_panel); }
+    PaintPanel();
+}
+static LRESULT CALLBACK RenameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(wp);
+        if (id == 1 || id == 3) { // save / restore original
+            std::wstring alias;
+            if (id == 1 && g_renameEdit) {
+                wchar_t buf[128] = {};
+                GetWindowTextW(g_renameEdit, buf, 128);
+                alias = buf;
+                while (!alias.empty() && iswspace(alias.front())) alias.erase(alias.begin());
+                while (!alias.empty() && iswspace(alias.back())) alias.pop_back();
+            }
+            SetAlias(g_renameId, g_renameOrig, alias);
+            CloseRename();
+            return 0;
+        }
+        if (id == 2) { CloseRename(); return 0; }
+    }
+    if (msg == WM_CTLCOLORSTATIC) {
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
+    }
+    if (msg == WM_CLOSE) { CloseRename(); return 0; }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { CloseRename(); return 0; }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void OpenRename(const Device& d) {
+    if (g_renameOpen) return;
+    g_renameId = d.id; g_renameOrig = d.name; g_renameOpen = true;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc = {};
+        wc.hInstance = g_inst;
+        wc.lpfnWndProc = RenameProc;
+        wc.lpszClassName = L"AudioToggleRename";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+        RegisterClassW(&wc);
+        registered = true;
+    }
+    RECT pr = {}; GetWindowRect(g_panel, &pr);
+    int w = (int)(400 * g_scale), h = (int)(238 * g_scale);
+    int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    g_renameWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"AudioToggleRename",
+        L"重命名设备", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        x, y, w, h, g_panel, nullptr, g_inst, nullptr);
+    if (!g_renameWnd) { g_renameOpen = false; return; }
+    HFONT font = g_renameFont = CreateFontW((int)(18 * g_scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, L"Microsoft YaHei UI");
+    auto mk = [&](const wchar_t* cls, const std::wstring& text, DWORD style,
+                  int cx, int cy, int cw, int ch, int id) {
+        HWND c = CreateWindowExW(0, cls, text.c_str(), WS_CHILD | WS_VISIBLE | style,
+            (int)(cx * g_scale), (int)(cy * g_scale), (int)(cw * g_scale), (int)(ch * g_scale),
+            g_renameWnd, (HMENU)(INT_PTR)id, g_inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    mk(L"STATIC", L"原名：" + StripNumPrefix(d.name), SS_LEFT | SS_ENDELLIPSIS, 20, 16, 360, 26, 0);
+    mk(L"STATIC", L"只在 AudioToggle 里显示，系统里的名字不变。清空保存即恢复原名。",
+       SS_LEFT, 20, 48, 360, 48, 0);
+    g_renameEdit = mk(L"EDIT", AliasFor(d.id, d.name),
+        WS_BORDER | ES_AUTOHSCROLL, 20, 104, 360, 38, 10);
+    SendMessageW(g_renameEdit, EM_LIMITTEXT, 40, 0);
+    mk(L"BUTTON", L"恢复原名", BS_PUSHBUTTON, 20, 158, 104, 38, 3);
+    mk(L"BUTTON", L"取消", BS_PUSHBUTTON, 176, 158, 92, 38, 2);
+    mk(L"BUTTON", L"保存", BS_DEFPUSHBUTTON, 276, 158, 104, 38, 1);
+    ShowWindow(g_renameWnd, SW_SHOW);
+    SetForegroundWindow(g_renameWnd);
+    SetFocus(g_renameEdit);
+    SendMessageW(g_renameEdit, EM_SETSEL, 0, -1);
 }
 
 // ---------- window procs ----------
@@ -1257,19 +1813,6 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HidePanel();
         return 0;
     case WM_TIMER:
-        if (wp == 3) {
-            if (PanelVisible() && !g_volDragging && GetTickCount() - g_panelShownAt > 300 &&
-                (GetAsyncKeyState(VK_LBUTTON) & 0x8000 ||
-                 GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
-                POINT pt = {}; GetCursorPos(&pt);
-                RECT r = {}; GetWindowRect(g_panel, &r);
-                if (!PtInRect(&r, pt)) {
-                    g_lastAutoHideTick = GetTickCount();
-                    HidePanel();
-                }
-            }
-            return 0;
-        }
         if (wp == 1) {
             // Fluent: enter 250ms cubic-bezier(0,0,0,1), exit 167ms + fade
             DWORD dur = g_closing ? 167 : 250;
@@ -1283,10 +1826,19 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_closing) { g_closing = false; HidePanelNow(); }
             }
         }
+        if (wp == 5) { // mode/check/capture animations
+            DWORD now2 = GetTickCount();
+            bool animDone = (!g_modeAnimStart || now2 - g_modeAnimStart > 260) &&
+                            (!g_checkAnimStart || now2 - g_checkAnimStart > 240) &&
+                            !g_captureKind;
+            if (animDone) { KillTimer(hwnd, 5); g_modeAnimStart = 0; g_checkAnimStart = 0; }
+            PaintPanel();
+            return 0;
+        }
         if (wp == 4) { // switch knob slide
             bool done = true;
-            const bool targets[2] = {GetAutoStart(), g_notify};
-            for (int i = 0; i < 2; i++) {
+            const bool targets[3] = {GetAutoStart(), g_notify, g_sound};
+            for (int i = 0; i < 3; i++) {
                 float target = targets[i] ? 1.0f : 0.0f;
                 if (g_switchPos[i] < 0) g_switchPos[i] = target;
                 float d = target - g_switchPos[i];
@@ -1303,7 +1855,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == WA_INACTIVE) {
             // Flyout logic: click desktop / other window -> dismiss.
             // Guard first 500ms so the opening click doesn't kill it.
-            if (PanelVisible() && GetTickCount() - g_panelShownAt > 500) {
+            if (PanelVisible() && !g_renameOpen && GetTickCount() - g_panelShownAt > 500) {
                 g_lastAutoHideTick = GetTickCount();
                 HidePanel();
             }
@@ -1323,30 +1875,26 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
             if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) mods |= MOD_WIN;
             bool isF = wp >= VK_F1 && wp <= VK_F24;
-            if (!mods && !isF) { Beep(300, 80); return 0; } // plain keys would steal game input
+            if (!mods && !isF) { PlayCue(false); return 0; } // plain keys would steal game input
             int kind = g_captureKind; g_captureKind = 0;
             UINT oldMods = kind == 9 ? g_hkSwitchMods : g_hkMicMods;
             UINT oldVk = kind == 9 ? g_hkSwitchVk : g_hkMicVk;
             UINT otherMods = kind == 9 ? g_hkMicMods : g_hkSwitchMods;
             UINT otherVk = kind == 9 ? g_hkMicVk : g_hkSwitchVk;
-            if (mods == otherMods && wp == otherVk) { Beep(300, 80); PaintPanel(); return 0; }
+            if (mods == otherMods && wp == otherVk) { PlayCue(false); PaintPanel(); return 0; }
             if (kind == 9) { g_hkSwitchMods = mods; g_hkSwitchVk = (UINT)wp; }
             else { g_hkMicMods = mods; g_hkMicVk = (UINT)wp; }
-            UnregisterHotKey(g_main, HOTKEY_ID);
-            UnregisterHotKey(g_main, HOTKEY_PANEL_ID);
-            UnregisterHotKey(g_main, HOTKEY_MIC_ID);
-            bool okS = RegisterHotKey(g_main, HOTKEY_ID, g_hkSwitchMods | MOD_NOREPEAT, g_hkSwitchVk) != FALSE;
-            RegisterHotKey(g_main, HOTKEY_PANEL_ID, g_hkSwitchMods | MOD_SHIFT | MOD_NOREPEAT, g_hkSwitchVk);
-            bool okM = RegisterHotKey(g_main, HOTKEY_MIC_ID, g_hkMicMods | MOD_NOREPEAT, g_hkMicVk) != FALSE;
-            if ((kind == 9 && !okS) || (kind == 10 && !okM)) {
+            HotkeyRegResult reg = RegisterHotkeySet(g_hkSwitchMods, g_hkSwitchVk,
+                                                    g_hkMicMods, g_hkMicVk);
+            if (!reg.AllOk()) {
                 if (kind == 9) { g_hkSwitchMods = oldMods; g_hkSwitchVk = oldVk; }
                 else { g_hkMicMods = oldMods; g_hkMicVk = oldVk; }
                 RegisterAllHotkeys();
-                Beep(300, 120);
+                PlayCue(false);
             } else {
-                g_hotkeyOk = okS;
+                g_hotkeyOk = reg.switchOk;
                 SaveConfig();
-                Beep(880, 60);
+                PlayCue(true);
             }
             PaintPanel();
             return 0;
@@ -1362,15 +1910,23 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONDOWN: {
-        int x = (int)(LOWORD(lp) / g_scale), y = (int)(HIWORD(lp) / g_scale);
+        int x = (int)((short)LOWORD(lp) / g_scale), y = (int)((short)HIWORD(lp) / g_scale);
         {
-            POINT pt = {x, y};
-            g_pressKind = -1; g_pressIndex = -1;
-            for (auto& hh : g_hits) if (PtInRect(&hh.r, pt)) { g_pressKind = hh.kind; g_pressIndex = hh.index; }
-            if (g_pressKind >= 0) PaintPanel();
+            const HitRect* hit = HitAt(x, y);
+            g_pressKind = hit ? hit->kind : -1;
+            g_pressIndex = hit ? hit->index : -1;
+            g_pressOriginKind = g_pressKind;
+            g_pressOriginIndex = g_pressIndex;
+            if (g_pressKind >= 0) { SetCapture(hwnd); PaintPanel(); }
+        }
+        if (g_settingsMode && y >= g_soundRowY && y < g_soundRowY + 56) {
+            g_soundDragging = true; SetCapture(hwnd);
+            g_soundVol = (x - 34.0f) / (g_panelW - 68.0f);
+            if (g_soundVol < 0) g_soundVol = 0; if (g_soundVol > 1) g_soundVol = 1;
+            PaintPanel();
         }
         if (!g_settingsMode && y >= g_volRowY && y < g_volRowY + 56) {
-            g_volDragging = true;
+            g_volDragging = true; g_knobScale = 1.25f;
             g_ssaa = 1;
             SetCapture(hwnd);
             ApplyVolume((x - 34.0f) / (g_panelW - 68.0f));
@@ -1379,21 +1935,29 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSEMOVE: {
-        int x = (int)(LOWORD(lp) / g_scale), y = (int)(HIWORD(lp) / g_scale);
+        int x = (int)((short)LOWORD(lp) / g_scale), y = (int)((short)HIWORD(lp) / g_scale);
+        if (g_soundDragging) {
+            g_soundVol = (x - 34.0f) / (g_panelW - 68.0f);
+            if (g_soundVol < 0) g_soundVol = 0; if (g_soundVol > 1) g_soundVol = 1;
+            PaintPanel(); return 0;
+        }
         if (g_volDragging) {
             ApplyVolume((x - 34.0f) / (g_panelW - 68.0f));
             PaintPanel();
             return 0;
         }
-        int kind = -1, index = -1;
-        for (auto& h : g_hits) {
-            POINT pt = {x, y};
-            if (PtInRect(&h.r, pt)) { kind = h.kind; index = h.index; break; }
-        }
-        // pill hits are inside row hits; prefer the later (pill) entry
-        for (auto& h : g_hits) {
-            POINT pt = {x, y};
-            if (h.kind == 1 && PtInRect(&h.r, pt)) { kind = 1; index = h.index; }
+        const HitRect* hit = HitAt(x, y);
+        int kind = hit ? hit->kind : -1;
+        int index = hit ? hit->index : -1;
+        if (g_pressOriginKind >= 0) {
+            int visualKind = (kind == g_pressOriginKind && index == g_pressOriginIndex)
+                                 ? g_pressOriginKind : -1;
+            if (visualKind != g_pressKind) {
+                g_pressKind = visualKind;
+                g_pressIndex = visualKind >= 0 ? g_pressOriginIndex : -1;
+                PaintPanel();
+            }
+            return 0;
         }
         if (kind != g_hoverKind || index != g_hoverIndex) {
             g_hoverKind = kind; g_hoverIndex = index;
@@ -1404,31 +1968,40 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSELEAVE:
-        g_hoverKind = -1; g_hoverIndex = -1; g_pressKind = -1;
+        g_hoverKind = -1; g_hoverIndex = -1;
+        if (g_pressOriginKind < 0) g_pressKind = -1;
         PaintPanel();
         return 0;
     case WM_LBUTTONUP: {
+        int originKind = g_pressOriginKind, originIndex = g_pressOriginIndex;
         g_pressKind = -1; g_pressIndex = -1;
-        if (g_volDragging) { g_volDragging = false; ReleaseCapture(); PaintPanel(); return 0; }
-        int x = (int)(LOWORD(lp) / g_scale), y = (int)(HIWORD(lp) / g_scale);
-        POINT pt = {x, y};
-        const HitRect* hit = nullptr;
-        for (auto& h : g_hits) if (PtInRect(&h.r, pt)) hit = &h; // last wins (pill over row)
-        if (!hit) return 0;
+        g_pressOriginKind = -1; g_pressOriginIndex = -1;
+        if (GetCapture() == hwnd && !g_soundDragging && !g_volDragging) ReleaseCapture();
+        if (g_soundDragging) { g_soundDragging = false; ReleaseCapture(); SaveConfig(); PlayCue(true); PaintPanel(); return 0; }
+        if (g_volDragging) { g_volDragging = false; g_knobScale = 1.0f; ReleaseCapture(); PlayVolumeCue(); PaintPanel(); return 0; }
+        int x = (int)((short)LOWORD(lp) / g_scale), y = (int)((short)HIWORD(lp) / g_scale);
+        const HitRect* hit = HitAt(x, y);
+        if (!hit || hit->kind != originKind || hit->index != originIndex) {
+            PaintPanel();
+            return 0;
+        }
         int kind = hit->kind, index = hit->index;
         if (kind == 7) {
-            g_settingsMode = true;
+            g_settingsMode = true; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
             FitPanel();
         } else if (kind == 8) {
-            g_settingsMode = false;
+            g_settingsMode = false; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
             FitPanel();
         } else if (kind == 5) {
-            g_editMode = !g_editMode;
+            g_editMode = !g_editMode; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
             FitPanel();
         } else if (kind == 0 && index < (int)g_devices.size() && !g_editMode) {
             Device d = g_devices[index];
+            g_checkAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
             DoSwitch(d); // stay open: user may adjust volume right after
             PaintPanel();
+        } else if (kind == 14 && index < (int)g_devices.size() && g_editMode) {
+            OpenRename(g_devices[index]);
         } else if (kind == 1 && index < (int)g_devices.size()) {
             if (g_editMode) ToggleHidden(g_devices[index]);
             else TogglePair(g_devices[index]);
@@ -1441,10 +2014,45 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SaveConfig();
             SetTimer(hwnd, 4, 8, nullptr);
             PaintPanel();
+        } else if (kind == 11) {
+            g_sound = !g_sound;
+            SaveConfig();
+            SetTimer(hwnd, 4, 8, nullptr);
+            PaintPanel();
         } else if (kind == 9 || kind == 10) {
-            g_captureKind = kind;
+            g_captureKind = kind; g_captureStart = GetTickCount(); SetTimer(hwnd, 5, 50, nullptr);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
+            PaintPanel();
+        } else if (kind == 13) {
+            if (HotkeysAreDefault()) {
+                ShowToast(L"\x5df2\x662f\x9ed8\x8ba4\x5feb\x6377\x952e", 4, true);
+            } else {
+                UINT oldSwitchMods = g_hkSwitchMods, oldSwitchVk = g_hkSwitchVk;
+                UINT oldMicMods = g_hkMicMods, oldMicVk = g_hkMicVk;
+                HotkeyRegResult reg = RegisterHotkeySet(HK_DEFAULT_SWITCH_MODS, HK_DEFAULT_SWITCH_VK,
+                                                        HK_DEFAULT_MIC_MODS, HK_DEFAULT_MIC_VK);
+                if (reg.AllOk()) {
+                    g_hkSwitchMods = HK_DEFAULT_SWITCH_MODS; g_hkSwitchVk = HK_DEFAULT_SWITCH_VK;
+                    g_hkMicMods = HK_DEFAULT_MIC_MODS; g_hkMicVk = HK_DEFAULT_MIC_VK;
+                    g_hotkeyOk = true;
+                    g_captureKind = 0;
+                    SaveConfig();
+                    PlayCue(true);
+                    ShowToast(L"\x5df2\x6062\x590d\x9ed8\x8ba4\xff1a" L"Ctrl+Alt+F11 / F10", 4, true);
+                } else {
+                    std::wstring conflict = !reg.switchOk
+                        ? HotkeyName(HK_DEFAULT_SWITCH_MODS, HK_DEFAULT_SWITCH_VK)
+                        : (!reg.panelOk
+                               ? HotkeyName(HK_DEFAULT_SWITCH_MODS | MOD_SHIFT, HK_DEFAULT_SWITCH_VK)
+                               : HotkeyName(HK_DEFAULT_MIC_MODS, HK_DEFAULT_MIC_VK));
+                    g_hkSwitchMods = oldSwitchMods; g_hkSwitchVk = oldSwitchVk;
+                    g_hkMicMods = oldMicMods; g_hkMicVk = oldMicVk;
+                    RegisterAllHotkeys();
+                    PlayCue(false);
+                    ShowToast(L"\x6062\x590d\x5931\x8d25\xff1a" + conflict + L" \x88ab\x5360\x7528", 4, true);
+                }
+            }
             PaintPanel();
         } else if (kind == 4) {
             PostQuitMessage(0);
@@ -1457,13 +2065,28 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK ToastProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TIMER && wp == 2) {
         DWORD el = GetTickCount() - g_toastStart;
-        if (el < 140) g_toastAlpha = (BYTE)(el * 255 / 140);
+        if (el < 200) g_toastAlpha = (BYTE)(el * 255 / 200);
         else if (el < 1750) g_toastAlpha = 255;
         else if (el < 2050) g_toastAlpha = (BYTE)(255 - (el - 1750) * 255 / 300);
         else {
             KillTimer(hwnd, 2);
+            g_toastVisible = false;
             ShowWindow(hwnd, SW_HIDE);
+            if (g_toastBackdrop) { delete g_toastBackdrop; g_toastBackdrop = nullptr; }
+            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
             return 0;
+        }
+        // slide toward target (enter from below, follow panel avoid)
+        int dy = g_toastTargetY - g_toastY;
+        RECT toastRect = {};
+        GetWindowRect(hwnd, &toastRect);
+        if (dy != 0 || toastRect.left != g_toastX) {
+            if (dy != 0) {
+                int step = dy / 4; if (step == 0) step = dy > 0 ? 1 : -1;
+                g_toastY += step;
+            }
+            SetWindowPos(hwnd, HWND_TOPMOST, g_toastX, g_toastY, 0, 0,
+                         SWP_NOACTIVATE | SWP_NOSIZE);
         }
         PaintToast();
         return 0;
@@ -1478,6 +2101,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_volDragging) HidePanel();
         return 0;
     case WM_TRAY: {
+        g_lastActivity = GetTickCount(); g_trimmed = false;
         // Like the system volume icon: left-click opens the panel,
         // right-click opens a context menu.
         UINT ev = LOWORD(lp);
@@ -1498,6 +2122,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_HOTKEY:
+        g_lastActivity = GetTickCount(); g_trimmed = false;
         Log("hotkey id=%d", (int)wp);
         if (wp == HOTKEY_ID) ToggleDevices();
         else if (wp == HOTKEY_PANEL_ID) { if (PanelVisible()) HidePanel(); else ShowPanel(); }
@@ -1506,16 +2131,30 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SHOW_PANEL:
         ShowPanel();
         return 0;
+    case WM_DEVICE_CHANGED:
+        SetTimer(hwnd, 13, 200, nullptr); // debounce bursts like SoundSwitch
+        return 0;
+    case WM_VOLUME_CHANGED: {
+        float v = (float)wp / 1000.0f;
+        if (fabsf(v - g_volume) > 0.001f) {
+            g_volume = v; g_volumeFwd = v;
+            if (PanelVisible()) PaintPanel();
+        }
+        return 0;
+    }
     case WM_TIMER:
-        if (wp == 10) { // poll for external device changes (cheap, 1.5s)
-            static int tick = 0;
-            if (++tick % 10 == 0) UpdateTray(); // watchdog: icon lost -> re-add
+        if (wp == 13) { // debounced device change
+            KillTimer(hwnd, 13);
             std::wstring before = g_currentId;
-            size_t beforeCount = g_devices.size();
             RefreshDevices();
-            if (g_currentId != before) UpdateTray();
-            if (PanelVisible() && (g_currentId != before || g_devices.size() != beforeCount))
-                PaintPanel();
+            if (g_currentId != before) { UpdateTray(); RebindVolumeNotify(); RefreshVolume(); }
+            if (PanelVisible()) PaintPanel();
+        } else if (wp == 10) { // idle memory trim only (30s)
+            if (!g_trimmed && !PanelVisible() && !g_toastVisible &&
+                GetTickCount() - g_lastActivity > 30000) {
+                g_trimmed = true;
+                SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+            }
         } else if (wp == 12) { // hotkey retry after takeover
             static int tries = 0;
             RegisterAllHotkeys();
@@ -1527,7 +2166,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DESTROY:
-        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        UnregisterNotifications();
+        g_nid.uFlags = TrayFlags(0); Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         return 0;
     }
@@ -1538,13 +2178,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_inst = inst;
     // single instance: second launch opens the panel of the first
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"AudioToggle_SingleInstance");
-    Log("startup v1.5.0 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
+    Log("startup v1.12.0 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"AudioToggleMain", nullptr);
         wchar_t title[64] = {};
         if (existing) GetWindowTextW(existing, title, 64);
         Log("existing hwnd=%p title=%ls", (void*)existing, title);
-        if (existing && wcscmp(title, L"AudioToggle 1.10.3") != 0) {
+        if (existing && wcscmp(title, L"AudioToggle 1.12.0") != 0) {
             // Older version still running in tray: replace it, don't talk to it.
             DWORD pid = 0;
             GetWindowThreadProcessId(existing, &pid);
@@ -1593,7 +2233,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = L"AudioToggleToast";
     RegisterClassW(&wc);
 
-    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.10.3", 0,
+    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.0", 0,
                              0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     g_panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                               L"AudioTogglePanel", L"", WS_POPUP,
@@ -1604,22 +2244,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     if (GetAutoStart()) SetAutoStart(true); // refresh path if exe moved
     AddTray();
+    RegisterNotifications();
     RegisterAllHotkeys();
     Log("hotkey ok=%d tray added", g_hotkeyOk ? 1 : 0);
     if (!g_hotkeyOk) SetTimer(g_main, 12, 1000, nullptr);
-    SetTimer(g_main, 10, 1500, nullptr);
+    g_lastActivity = GetTickCount();
+    SetTimer(g_main, 10, 30000, nullptr); // idle trim check
     RefreshDevices();
     if (!PairReady()) SetTimer(g_main, 11, 500, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (g_renameWnd && IsDialogMessageW(g_renameWnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     UnregisterHotKey(g_main, HOTKEY_ID);
     UnregisterHotKey(g_main, HOTKEY_PANEL_ID);
     UnregisterHotKey(g_main, HOTKEY_MIC_ID);
-    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    g_nid.uFlags = TrayFlags(0); Shell_NotifyIconW(NIM_DELETE, &g_nid);
     GdiplusShutdown(gdiplusToken);
     CoUninitialize();
     CloseHandle(mutex);
