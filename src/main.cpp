@@ -827,31 +827,19 @@ static void EnableAcrylic(HWND hwnd, bool dark) {
 }
 // Specular sheen + rim light over a rounded-rect glass surface.
 static void PaintGlassFinish(Graphics& g, float w, float h, float r, bool dark) {
-    // 2% noise texture (acrylic signature), deterministic pattern
-    {
-        static Bitmap* noise = nullptr;
-        if (!noise) {
-            noise = new Bitmap(128, 128, PixelFormat32bppARGB);
-            unsigned seed = 22222;
-            for (int yy = 0; yy < 128; yy++)
-                for (int xx = 0; xx < 128; xx++) {
-                    seed = seed * 1103515245 + 12345;
-                    BYTE v = (BYTE)((seed >> 16) & 0xFF);
-                    noise->SetPixel(xx, yy, Color(9, v, v, v));
-                }
-        }
-        GraphicsPath clip; RoundRectPath(clip, 1.0f, 1.0f, w - 2.0f, h - 2.0f, r - 1.0f);
-        g.SetClip(&clip);
-        TextureBrush tb(noise, WrapModeTile);
-        g.FillRectangle(&tb, 0.0f, 0.0f, w, h);
-        g.ResetClip();
-    }
     // rim light: bright at top, fading down
     LinearGradientBrush rimBrush(PointF(0, 0), PointF(0, h),
-        Color(dark ? 170 : 220, 255, 255, 255), Color(28, 255, 255, 255));
-    Pen rimPen(&rimBrush, 1.4f);
-    GraphicsPath rimPath; RoundRectPath(rimPath, 0.7f, 0.7f, w - 1.4f, h - 1.4f, r);
+        Color(255, 255, 255, 255), Color(dark ? 90 : 120, 255, 255, 255));
+    Pen rimPen(&rimBrush, 1.6f);
+    GraphicsPath rimPath; RoundRectPath(rimPath, 0.8f, 0.8f, w - 1.6f, h - 1.6f, r);
     g.DrawPath(&rimPen, &rimPath);
+    // inner top sheen: soft highlight just inside the top edge
+    LinearGradientBrush sheen(PointF(0, 0), PointF(0, h * 0.45f),
+        Color(dark ? 46 : 70, 255, 255, 255), Color(0, 255, 255, 255));
+    GraphicsPath sheenClip; RoundRectPath(sheenClip, 1.0f, 1.0f, w - 2.0f, h - 2.0f, r - 1.0f);
+    g.SetClip(&sheenClip);
+    g.FillRectangle(&sheen, 0.0f, 0.0f, w, h * 0.45f);
+    g.ResetClip();
 }
 
 
@@ -881,7 +869,7 @@ static Bitmap* CaptureBackdrop(int x, int y, int w, int h) {
         std::vector<BYTE> src((size_t)w * h * 4), dst((size_t)w * h * 4);
         for (int y = 0; y < h; y++)
             memcpy(&src[(size_t)y * w * 4], (BYTE*)bd.Scan0 + (size_t)y * bd.Stride, (size_t)w * 4);
-        const int R = 14;
+        const int R = 28;
         for (int pass = 0; pass < 3; pass++) {
             // horizontal
             for (int y = 0; y < h; y++) {
@@ -930,7 +918,7 @@ static void DrawBackdrop(Graphics& g, Bitmap* backdrop, float w, float h, float 
     g.SetClip(&clip);
     g.SetInterpolationMode(InterpolationModeBilinear);
     // slight saturation boost like real glass
-    const float sat = 1.5f, lr = 0.3086f, lg = 0.6094f, lb = 0.0820f;
+    const float sat = 1.2f, lr = 0.3086f, lg = 0.6094f, lb = 0.0820f;
     ColorMatrix cm = {{{lr*(1-sat)+sat, lr*(1-sat),     lr*(1-sat),     0, 0},
                        {lg*(1-sat),     lg*(1-sat)+sat, lg*(1-sat),     0, 0},
                        {lb*(1-sat),     lb*(1-sat),     lb*(1-sat)+sat, 0, 0},
@@ -1877,6 +1865,8 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_CAPTURECHANGED:
+        if ((HWND)lp == hwnd) return 0; // re-SetCapture to self, not a real loss
+        [[fallthrough]];
     case WM_CANCELMODE:
         g_volDragging = false; g_soundDragging = false; g_knobScale = 1.0f;
         g_pressKind = -1; g_pressIndex = -1;
@@ -1953,7 +1943,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_pressKind >= 0) { SetCapture(hwnd); PaintPanel(); }
         }
         if (g_settingsMode && y >= g_soundRowY && y < g_soundRowY + 56) {
-            g_soundDragging = true; SetCapture(hwnd);
+            g_soundDragging = true; if (GetCapture() != hwnd) SetCapture(hwnd);
             g_soundVol = (x - 34.0f) / (g_panelW - 68.0f);
             if (g_soundVol < 0) g_soundVol = 0; if (g_soundVol > 1) g_soundVol = 1;
             PaintPanel();
@@ -1961,7 +1951,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!g_settingsMode && y >= g_volRowY && y < g_volRowY + 56) {
             g_volDragging = true; g_knobScale = 1.25f;
             g_ssaa = 1;
-            SetCapture(hwnd);
+            if (GetCapture() != hwnd) SetCapture(hwnd);
             ApplyVolume((x - 34.0f) / (g_panelW - 68.0f));
             PaintPanel();
         }
@@ -2212,13 +2202,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_inst = inst;
     // single instance: second launch opens the panel of the first
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"AudioToggle_SingleInstance");
-    Log("startup v1.12.1 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
+    Log("startup v1.12.3 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"AudioToggleMain", nullptr);
         wchar_t title[64] = {};
         if (existing) GetWindowTextW(existing, title, 64);
         Log("existing hwnd=%p title=%ls", (void*)existing, title);
-        if (existing && wcscmp(title, L"AudioToggle 1.12.1") != 0) {
+        if (existing && wcscmp(title, L"AudioToggle 1.12.3") != 0) {
             MessageBoxW(nullptr,
                 L"旧版本 AudioToggle 还在托盘运行。\n请先右键托盘图标退出旧版，再启动新版。",
                 L"AudioToggle", MB_OK | MB_ICONINFORMATION);
@@ -2258,7 +2248,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = L"AudioToggleToast";
     RegisterClassW(&wc);
 
-    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.1", 0,
+    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.3", 0,
                              0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     g_panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                               L"AudioTogglePanel", L"", WS_POPUP,
