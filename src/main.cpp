@@ -118,6 +118,7 @@ static DeviceNotifyClient g_deviceNotify;
 static VolumeNotifyClient g_volumeNotify;
 static IMMDeviceEnumerator* g_enum = nullptr;
 static IAudioEndpointVolume* g_volNotifyObj = nullptr;
+static std::wstring g_volNotifyId;
 static std::vector<Device> g_devices;
 static std::wstring g_currentId;
 static std::wstring g_cfgPath;
@@ -1003,6 +1004,7 @@ static void RebindVolumeNotify() { // follow the current default endpoint
         g_volNotifyObj = nullptr;
     }
     g_volNotifyObj = EndpointVolume();
+    g_volNotifyId = g_currentId;
     if (g_volNotifyObj)
         g_volNotifyObj->RegisterControlChangeNotify(&g_volumeNotify);
 }
@@ -1579,50 +1581,75 @@ static void ToggleDevices() {
 static void ToggleMicMute() {
     IMMDeviceEnumerator* en = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en)
+                                __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en) {
+        PlayCue(false);
+        ShowToast(L"无法确认麦克风状态，未做更改", 3, true);
         return;
+    }
     IMMDeviceCollection* col = nullptr;
     en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &col);
     en->Release();
-    if (!col) return;
-    UINT count = 0;
-    col->GetCount(&count);
-    bool anyUnmuted = false;
-    for (UINT i = 0; i < count; i++) {
-        IMMDevice* dev = nullptr;
-        if (FAILED(col->Item(i, &dev)) || !dev) continue;
-        IAudioEndpointVolume* vol = nullptr;
-        dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol);
-        dev->Release();
-        if (!vol) continue;
-        BOOL muted = FALSE;
-        if (SUCCEEDED(vol->GetMute(&muted)) && !muted) anyUnmuted = true;
-        vol->Release();
-    }
-    bool targetMute = anyUnmuted;
-    int done = 0;
-    for (UINT i = 0; i < count; i++) {
-        IMMDevice* dev = nullptr;
-        if (FAILED(col->Item(i, &dev)) || !dev) continue;
-        IAudioEndpointVolume* vol = nullptr;
-        dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol);
-        dev->Release();
-        if (!vol) continue;
-        if (SUCCEEDED(vol->SetMute(targetMute ? TRUE : FALSE, nullptr))) done++;
-        vol->Release();
-    }
-    col->Release();
-    Log("mic toggle mute=%d devices=%d done=%d", targetMute ? 1 : 0, (int)count, done);
-    if (!done) {
+    if (!col) {
         PlayCue(false);
-        ShowToast(L"\x672a\x627e\x5230\x9ea6\x514b\x98ce\x8bbe\x5907", 3, true);
+        ShowToast(L"无法确认麦克风状态，未做更改", 3, true);
         return;
     }
-    PlayCue(!targetMute); // audible state cue in-game
-    if (targetMute)
-        ShowToast(L"\x9ea6\x514b\x98ce\x5df2\x9759\x97f3\xff0c\x961f\x53cb\x542c\x4e0d\x5230", 3, true);
-    else
-        ShowToast(L"\x9ea6\x514b\x98ce\x5df2\x5f00\x9ea6", 2, true);
+    UINT count = 0;
+    col->GetCount(&count);
+    struct Mic { IAudioEndpointVolume* vol; bool readOk; bool muted; };
+    std::vector<Mic> mics;
+    bool anyUnmuted = false, anyUnknown = false;
+    for (UINT i = 0; i < count; i++) {
+        IMMDevice* dev = nullptr;
+        if (FAILED(col->Item(i, &dev)) || !dev) { anyUnknown = true; continue; }
+        IAudioEndpointVolume* vol = nullptr;
+        dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&vol);
+        dev->Release();
+        if (!vol) { anyUnknown = true; continue; }
+        BOOL muted = FALSE;
+        bool ok = SUCCEEDED(vol->GetMute(&muted));
+        if (!ok) anyUnknown = true;
+        else if (!muted) anyUnmuted = true;
+        mics.push_back({vol, ok, muted != FALSE});
+    }
+    col->Release();
+    if (mics.empty()) {
+        PlayCue(false);
+        ShowToast(L"未找到麦克风设备", 3, true);
+        return;
+    }
+    if (!anyUnmuted && anyUnknown) { // state unknown: never auto-unmute
+        for (auto& m : mics) m.vol->Release();
+        PlayCue(false);
+        ShowToast(L"无法确认麦克风状态，未做更改", 3, true);
+        return;
+    }
+    bool targetMute = anyUnmuted;
+    int verified = 0;
+    for (auto& m : mics) {
+        BOOL after = FALSE;
+        if (SUCCEEDED(m.vol->SetMute(targetMute ? TRUE : FALSE, nullptr)) &&
+            SUCCEEDED(m.vol->GetMute(&after)) && (after != FALSE) == targetMute)
+            verified++;
+        m.vol->Release();
+    }
+    Log("mic toggle mute=%d devices=%d verified=%d", targetMute ? 1 : 0,
+        (int)mics.size(), verified);
+    if (verified == (int)mics.size() && !anyUnknown) {
+        PlayCue(!targetMute);
+        wchar_t buf[96];
+        if (targetMute)
+            swprintf(buf, 96, L"已静音当前检测到的 %d 个输入设备", verified);
+        else
+            swprintf(buf, 96, L"已开麦（%d 个输入设备）", verified);
+        ShowToast(buf, targetMute ? 3 : 2, true);
+    } else {
+        PlayCue(false);
+        wchar_t buf[96];
+        swprintf(buf, 96, L"部分失败：%d/%d 个输入设备已%s", verified,
+                 (int)mics.size(), targetMute ? L"静音" : L"开麦");
+        ShowToast(buf, 3, true);
+    }
 }
 static void ToggleHidden(const Device& d) {
     if (IsHidden(d)) {
@@ -1849,6 +1876,12 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (done) KillTimer(hwnd, 4);
         }
         return 0;
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        g_volDragging = false; g_soundDragging = false; g_knobScale = 1.0f;
+        g_pressKind = -1; g_pressIndex = -1;
+        PaintPanel();
+        return 0;
     case WM_ACTIVATE:
         Log("panel activate=%d wasActive=%d sinceShown=%lu",
             (int)LOWORD(wp), g_panelWasActive ? 1 : 0, GetTickCount() - g_panelShownAt);
@@ -1990,10 +2023,10 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_settingsMode = true; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
             FitPanel();
         } else if (kind == 8) {
-            g_settingsMode = false; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
+            g_settingsMode = false; g_captureKind = 0; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
             FitPanel();
         } else if (kind == 5) {
-            g_editMode = !g_editMode; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
+            g_editMode = !g_editMode; g_captureKind = 0; g_modeAnimStart = GetTickCount(); SetTimer(hwnd, 5, 16, nullptr);
             FitPanel();
         } else if (kind == 0 && index < (int)g_devices.size() && !g_editMode) {
             Device d = g_devices[index];
@@ -2147,7 +2180,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd, 13);
             std::wstring before = g_currentId;
             RefreshDevices();
-            if (g_currentId != before) { UpdateTray(); RebindVolumeNotify(); RefreshVolume(); }
+            if (g_currentId != before) UpdateTray();
+            if (g_currentId != g_volNotifyId) { RebindVolumeNotify(); RefreshVolume(); }
             if (PanelVisible()) PaintPanel();
         } else if (wp == 10) { // idle memory trim only (30s)
             if (!g_trimmed && !PanelVisible() && !g_toastVisible &&
@@ -2178,29 +2212,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_inst = inst;
     // single instance: second launch opens the panel of the first
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"AudioToggle_SingleInstance");
-    Log("startup v1.12.0 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
+    Log("startup v1.12.1 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"AudioToggleMain", nullptr);
         wchar_t title[64] = {};
         if (existing) GetWindowTextW(existing, title, 64);
         Log("existing hwnd=%p title=%ls", (void*)existing, title);
-        if (existing && wcscmp(title, L"AudioToggle 1.12.0") != 0) {
-            // Older version still running in tray: replace it, don't talk to it.
-            DWORD pid = 0;
-            GetWindowThreadProcessId(existing, &pid);
-            HANDLE proc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
-            Log("terminate old pid=%lu proc=%p err=%lu", pid, (void*)proc, GetLastError());
-            if (proc) {
-                TerminateProcess(proc, 0);
-                WaitForSingleObject(proc, 3000);
-                CloseHandle(proc);
-            }
-            CloseHandle(mutex);
-            mutex = CreateMutexW(nullptr, TRUE, L"AudioToggle_SingleInstance");
-        } else {
-            if (existing) PostMessageW(existing, WM_SHOW_PANEL, 0, 0);
+        if (existing && wcscmp(title, L"AudioToggle 1.12.1") != 0) {
+            MessageBoxW(nullptr,
+                L"旧版本 AudioToggle 还在托盘运行。\n请先右键托盘图标退出旧版，再启动新版。",
+                L"AudioToggle", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
+        if (existing) PostMessageW(existing, WM_SHOW_PANEL, 0, 0);
+        return 0;
     }
     // per-monitor DPI awareness (Win10 1607+), fall back silently
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -2233,7 +2258,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = L"AudioToggleToast";
     RegisterClassW(&wc);
 
-    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.0", 0,
+    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.1", 0,
                              0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     g_panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                               L"AudioTogglePanel", L"", WS_POPUP,
