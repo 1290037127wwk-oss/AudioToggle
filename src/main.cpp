@@ -912,7 +912,9 @@ static Bitmap* CaptureBackdrop(int x, int y, int w, int h) {
 }
 static Bitmap* g_panelBackdrop = nullptr;
 static Bitmap* g_toastBackdrop = nullptr;
-static void DrawBackdrop(Graphics& g, Bitmap* backdrop, float w, float h, float r) {
+static int g_toastBackdropTop = 0; // screen Y where the backdrop strip starts
+static void DrawBackdrop(Graphics& g, Bitmap* backdrop, float w, float h, float r,
+                         int srcYPx = 0, int srcHPx = 0) {
     if (!backdrop) return;
     GraphicsPath clip; RoundRectPath(clip, 1.0f, 1.0f, w - 2.0f, h - 2.0f, r - 1.0f);
     g.SetClip(&clip);
@@ -926,9 +928,23 @@ static void DrawBackdrop(Graphics& g, Bitmap* backdrop, float w, float h, float 
                        {0, 0, 0, 0, 1}}};
     ImageAttributes ia;
     ia.SetColorMatrix(&cm);
-    g.DrawImage(backdrop, RectF(0, 0, w, h), 0, 0,
-                (REAL)backdrop->GetWidth(), (REAL)backdrop->GetHeight(), UnitPixel, &ia);
+    int sh = srcHPx > 0 ? srcHPx : (int)backdrop->GetHeight();
+    int sy = std::min(std::max(0, srcYPx), std::max(0, (int)backdrop->GetHeight() - sh));
+    g.DrawImage(backdrop, RectF(0, 0, w, h), 0, (REAL)sy,
+                (REAL)backdrop->GetWidth(), (REAL)sh, UnitPixel, &ia);
     g.ResetClip();
+}
+
+// Capture the whole strip the toast will travel through, so its glass
+// background stays continuous while sliding (drawn with a Y offset).
+static void CaptureToastStrip(int top, int bottom) {
+    int tw = (int)(TOAST_W * g_scale);
+    bool wasVisible = g_toast && IsWindowVisible(g_toast);
+    if (wasVisible) ShowWindow(g_toast, SW_HIDE);
+    if (g_toastBackdrop) { delete g_toastBackdrop; g_toastBackdrop = nullptr; }
+    g_toastBackdrop = CaptureBackdrop(g_toastX, top, tw, bottom - top);
+    g_toastBackdropTop = top;
+    if (wasVisible) ShowWindow(g_toast, SW_SHOWNOACTIVATE);
 }
 
 // ---------- panel ----------
@@ -1378,6 +1394,7 @@ static void ShowPanel() {
         int th = (int)(TOAST_H * g_scale);
         g_toastTargetY = g_panelBaseY - th - (int)(8 * g_scale);
         g_toastX = g_panelX; // same width as panel: both edges aligned
+        CaptureToastStrip(g_toastTargetY, g_toastY + th);
     }
     g_animT = 0; g_closing = false; g_animStart = GetTickCount();
     SetTimer(g_panel, 1, 8, nullptr); // Fluent flyout entrance
@@ -1395,6 +1412,7 @@ static void HidePanelNow() {
         int tw = (int)(TOAST_W * g_scale), th = (int)(TOAST_H * g_scale);
         g_toastX = work.right - tw - (int)(12 * g_scale);
         g_toastTargetY = work.bottom - th - (int)(12 * g_scale);
+        if (g_toastY >= g_toastTargetY) CaptureToastStrip(g_toastTargetY, g_toastTargetY + th);
     }
     if (g_panelBackdrop) { delete g_panelBackdrop; g_panelBackdrop = nullptr; }
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
@@ -1411,6 +1429,7 @@ static void HidePanel() {
         int tw = (int)(TOAST_W * g_scale), th = (int)(TOAST_H * g_scale);
         g_toastX = work.right - tw - (int)(12 * g_scale);
         g_toastTargetY = work.bottom - th - (int)(12 * g_scale);
+        CaptureToastStrip(g_toastY, g_toastTargetY + th);
     }
     g_closing = true;
     g_animStart = GetTickCount();
@@ -1437,9 +1456,7 @@ static void FitPanel() { // re-anchor bottom edge after row count changes
         g_toastY = g_toastTargetY; // snap with the panel resize, never overlap it
         SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastY, 0, 0,
                      SWP_NOACTIVATE | SWP_NOSIZE);
-        if (g_toastBackdrop) { delete g_toastBackdrop; g_toastBackdrop = nullptr; }
-        g_toastBackdrop = CaptureBackdrop(g_toastX, g_toastY,
-            (int)(TOAST_W * g_scale), (int)(TOAST_H * g_scale));
+        CaptureToastStrip(g_toastY, g_toastY + (int)(TOAST_H * g_scale));
     }
     PaintPanel();
 }
@@ -1451,7 +1468,8 @@ static void PaintToast() {
     const int W = TOAST_W, H = TOAST_H;
     int w = (int)(W * g_scale), h = (int)(H * g_scale);
     PresentLayered(g_toast, w, h, g_toastAlpha, [&](Graphics& g) {
-        DrawBackdrop(g, g_toastBackdrop, (float)W, (float)H, 20);
+        DrawBackdrop(g, g_toastBackdrop, (float)W, (float)H, 20,
+                     g_toastY - g_toastBackdropTop, h);
         FillRound(g, 0.5f, 0.5f, W - 1.0f, H - 1.0f, 20, t.bg);
         PaintGlassFinish(g, (float)W, (float)H, 20, g_dark);
         SolidBrush circle(t.accent);
@@ -1523,6 +1541,7 @@ static void ShowToast(const std::wstring& text, int glyph, bool force) {
     EnableAcrylic(g_toast, g_dark);
     if (g_toastBackdrop) { delete g_toastBackdrop; g_toastBackdrop = nullptr; }
     g_toastBackdrop = CaptureBackdrop(x, y, w, h);
+    g_toastBackdropTop = y;
     SetWindowPos(g_toast, HWND_TOPMOST, g_toastX, g_toastY, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     ApplyRoundedRegion(g_toast, w, h, 20);
     g_toastAlpha = 0;
@@ -2202,13 +2221,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_inst = inst;
     // single instance: second launch opens the panel of the first
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"AudioToggle_SingleInstance");
-    Log("startup v1.12.3 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
+    Log("startup v1.12.4 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"AudioToggleMain", nullptr);
         wchar_t title[64] = {};
         if (existing) GetWindowTextW(existing, title, 64);
         Log("existing hwnd=%p title=%ls", (void*)existing, title);
-        if (existing && wcscmp(title, L"AudioToggle 1.12.3") != 0) {
+        if (existing && wcscmp(title, L"AudioToggle 1.12.4") != 0) {
             MessageBoxW(nullptr,
                 L"旧版本 AudioToggle 还在托盘运行。\n请先右键托盘图标退出旧版，再启动新版。",
                 L"AudioToggle", MB_OK | MB_ICONINFORMATION);
@@ -2248,7 +2267,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = L"AudioToggleToast";
     RegisterClassW(&wc);
 
-    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.3", 0,
+    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.4", 0,
                              0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     g_panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                               L"AudioTogglePanel", L"", WS_POPUP,
