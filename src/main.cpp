@@ -1507,7 +1507,7 @@ static void ShowToast(const std::wstring& text, int glyph, bool force) {
     { // exclusive fullscreen: no window can draw over game -> system balloon
         QUERY_USER_NOTIFICATION_STATE st = QUNS_ACCEPTS_NOTIFICATIONS;
         if (SUCCEEDED(SHQueryUserNotificationState(&st)) &&
-            (st == QUNS_BUSY || st == QUNS_RUNNING_D3D_FULL_SCREEN)) {
+            (st == QUNS_RUNNING_D3D_FULL_SCREEN)) {
             NOTIFYICONDATAW nid = g_nid;
             nid.uFlags = TrayFlags(NIF_INFO);
             wcsncpy(nid.szInfoTitle, L"AudioToggle", 63);
@@ -2221,13 +2221,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_inst = inst;
     // single instance: second launch opens the panel of the first
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"AudioToggle_SingleInstance");
-    Log("startup v1.12.4 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
+    Log("startup v1.12.5 mutex-exists=%d", GetLastError() == ERROR_ALREADY_EXISTS ? 1 : 0);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"AudioToggleMain", nullptr);
         wchar_t title[64] = {};
         if (existing) GetWindowTextW(existing, title, 64);
         Log("existing hwnd=%p title=%ls", (void*)existing, title);
-        if (existing && wcscmp(title, L"AudioToggle 1.12.4") != 0) {
+        if (existing && wcscmp(title, L"AudioToggle 1.12.5") != 0) {
             MessageBoxW(nullptr,
                 L"旧版本 AudioToggle 还在托盘运行。\n请先右键托盘图标退出旧版，再启动新版。",
                 L"AudioToggle", MB_OK | MB_ICONINFORMATION);
@@ -2267,7 +2267,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = L"AudioToggleToast";
     RegisterClassW(&wc);
 
-    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.4", 0,
+    g_main = CreateWindowExW(0, L"AudioToggleMain", L"AudioToggle 1.12.5", 0,
                              0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     g_panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                               L"AudioTogglePanel", L"", WS_POPUP,
